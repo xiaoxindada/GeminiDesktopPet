@@ -24,6 +24,12 @@ from services.antigravity_watcher_service import AntigravityWatcherService
 from services.app_follow_service import AppFollowService
 from services.app_logger import AppLogger
 from services.character_profile_service import CharacterProfileService
+from services.game_guide_service import (
+    CaptureContext,
+    GameGuideHotkeyFilter,
+    capture_primary_screen,
+    get_foreground_window_title,
+)
 from services.gemini_chat_service import GeminiChatService
 from services.settings_service import SettingsService
 from services.sound_service import SoundService
@@ -47,6 +53,7 @@ from services.win32_ipc import (
 from themes import STARLIGHT_MENU_QSS
 from views import (
     CharacterEditorWindow,
+    GameGuideWindow,
     PetWindow,
     ProfileWindow,
     QuotaWindow,
@@ -156,10 +163,12 @@ class PetApplicationCoordinator(QObject):
 
         # 子窗口引用缓存
         self._quota_win: Optional[QuotaWindow] = None
+        self._game_guide_win: Optional[GameGuideWindow] = None
         self._profile_win: Optional[ProfileWindow] = None
         self._editor_win: Optional[CharacterEditorWindow] = None
         self._settings_win: Optional[SettingsWindow] = None
         self._update_win: Optional[UpdateWindow] = None
+        self._hotkey_filter: Optional[GameGuideHotkeyFilter] = None
 
         # 创建主桌宠窗口与系统托盘
         self._pet = PetWindow(
@@ -179,6 +188,7 @@ class PetApplicationCoordinator(QObject):
         )
 
         self._wire_signals()
+        self._setup_game_guide_hotkeys()
         self._start_watcher()
 
         # 若由联动监听唤醒则播放欢迎提示，否则直接显示主桌宠窗口
@@ -200,6 +210,7 @@ class PetApplicationCoordinator(QObject):
             lambda: self.open_settings_window("chat")
         )
         self._pet.open_quota_requested.connect(self.toggle_quota_window)
+        self._pet.open_game_guide_requested.connect(self.open_game_guide_text)
         self._pet.open_update_requested.connect(self.open_update_window)
         self._pet.settings_synced.connect(self._sync_all_views_from_settings)
         self._pet.visual_bounds_changed.connect(self._keep_quota_window_clear)
@@ -499,6 +510,54 @@ class PetApplicationCoordinator(QObject):
         # 托盘/Tool 右键菜单关闭瞬间 Windows 可能将焦点还给原前台窗口，下一帧补一次置前
         QTimer.singleShot(0, _bring_front)
 
+    # ==================== Game Guide Overlay & Hotkeys ====================
+
+    def _setup_game_guide_hotkeys(self) -> None:
+        self._hotkey_filter = GameGuideHotkeyFilter(
+            on_screenshot_guide=self.open_game_guide_with_screenshot,
+            on_text_guide=self.open_game_guide_text,
+        )
+        self._app.installNativeEventFilter(self._hotkey_filter)
+        ok_q, ok_w = self._hotkey_filter.register()
+        AppLogger.info("GameGuide", f"Global hotkeys registered: Alt+Q={ok_q}, Alt+W={ok_w}")
+
+    def _ensure_game_guide_window(self) -> GameGuideWindow:
+        if self._game_guide_win is None:
+            self._game_guide_win = GameGuideWindow()
+            self._game_guide_win.query_started.connect(
+                lambda: self._pet.show_bubble("收到！正在帮你看画面并查最新攻略喵~🎮", 3.5)
+            )
+            self._game_guide_win.query_finished.connect(
+                lambda ok: self._pet.show_bubble(
+                    "攻略查好啦，快看浮窗喵✨" if ok else "呜，这次查攻略出了点小状况喵…", 3.5
+                )
+            )
+        return self._game_guide_win
+
+    def open_game_guide_with_screenshot(self) -> None:
+        """Alt+Q：在浮窗弹出前先抓取当前前台游戏标题与画面，再弹出攻略浮窗。"""
+        title = get_foreground_window_title()
+        if self._game_guide_win is not None and self._game_guide_win.isVisible():
+            self._game_guide_win.hide()
+            QTimer.singleShot(
+                150,
+                lambda t=title: self._ensure_game_guide_window().open_with_context(
+                    CaptureContext(window_title=t, image_path=capture_primary_screen())
+                ),
+            )
+            return
+        img = capture_primary_screen()
+        self._ensure_game_guide_window().open_with_context(
+            CaptureContext(window_title=title, image_path=img)
+        )
+
+    def open_game_guide_text(self) -> None:
+        """Alt+W 或菜单入口：不截屏，直接弹出攻略浮窗打字快搜。"""
+        title = get_foreground_window_title()
+        self._ensure_game_guide_window().open_with_context(
+            CaptureContext(window_title=title, image_path=None)
+        )
+
     # ==================== Silent Update Check ====================
 
     def _start_silent_update_check(self) -> None:
@@ -537,6 +596,7 @@ class PetApplicationCoordinator(QObject):
         try:
             windows = (
                 self._quota_win,
+                getattr(self, "_game_guide_win", None),
                 self._profile_win,
                 self._editor_win,
                 self._settings_win,
@@ -576,6 +636,11 @@ class PetApplicationCoordinator(QObject):
                     win.deleteLater()
 
             self._tray.dispose()
+            hotkey_filter = getattr(self, "_hotkey_filter", None)
+            if hotkey_filter is not None:
+                hotkey_filter.unregister()
+                self._app.removeNativeEventFilter(hotkey_filter)
+                self._hotkey_filter = None
             self._sound.dispose()
             sprites = getattr(self, "_sprites", None)
             if sprites is not None and hasattr(sprites, "dispose"):
