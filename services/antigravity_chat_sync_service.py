@@ -15,7 +15,6 @@ from services.app_logger import AppLogger
 
 _CONVERSATION_DIRS = (
     Path.home() / ".gemini" / "antigravity" / "conversations",
-    Path.home() / ".gemini" / "antigravity-cli" / "conversations",
 )
 # 会话库里的步骤类型：14 是用户输入，15 是助手回复，132 是工具调用。
 _TOOL_STEP_TYPE = 132
