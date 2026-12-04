@@ -587,6 +587,7 @@ class PetWindow(QWidget):
     open_chat_settings_requested = Signal()
     open_quota_requested = Signal()
     open_game_guide_requested = Signal()
+    cleanup_memory_requested = Signal()
     open_update_requested = Signal()
     settings_synced = Signal()
     visual_bounds_changed = Signal()
@@ -1305,6 +1306,11 @@ class PetWindow(QWidget):
             slot=self.open_game_guide_requested,
             tip="Alt+Q 一键截屏问攻略，Alt+W 打字快搜攻略（直连反重力）",
         )
+        self._act_cleanup_memory = self._new_menu_action(
+            "🧹 清理内存与显存",
+            slot=self.cleanup_memory_requested,
+            tip="优雅卸载 Ollama/ComfyUI 显存模型并回收进程闲置内存",
+        )
         self._act_reset_position = self._new_menu_action(
             "📍 回到屏幕右下角", slot=self.reset_to_bottom_right
         )
@@ -1358,6 +1364,7 @@ class PetWindow(QWidget):
             self._act_runtime_log,
             self._act_quota,
             self._act_game_guide,
+            self._act_cleanup_memory,
             MENU_SEPARATOR,
             self._act_editor,
             self._act_profile,

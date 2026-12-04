@@ -31,6 +31,7 @@ from services.game_guide_service import (
     get_foreground_window_title,
 )
 from services.gemini_chat_service import GeminiChatService
+from services.memory_cleaner_service import CleanupReport, MemoryCleanupWorker
 from services.settings_service import SettingsService
 from services.sound_service import SoundService
 from services.sprite_manager import SpriteManager
@@ -111,6 +112,7 @@ class PetApplicationCoordinator(QObject):
         self._ipc_thread: Optional[threading.Thread] = None
         self._latest_update_result: Optional[UpdateCheckResult] = None
         self._silent_update_worker: Optional[_SilentUpdateWorker] = None
+        self._cleanup_worker: Optional[MemoryCleanupWorker] = None
 
         # 解析启动模式参数
         low_args = [a.lower() for a in args]
@@ -211,6 +213,7 @@ class PetApplicationCoordinator(QObject):
         )
         self._pet.open_quota_requested.connect(self.toggle_quota_window)
         self._pet.open_game_guide_requested.connect(self.open_game_guide_text)
+        self._pet.cleanup_memory_requested.connect(self.run_memory_cleanup)
         self._pet.open_update_requested.connect(self.open_update_window)
         self._pet.settings_synced.connect(self._sync_all_views_from_settings)
         self._pet.visual_bounds_changed.connect(self._keep_quota_window_clear)
@@ -532,6 +535,7 @@ class PetApplicationCoordinator(QObject):
                     "攻略查好啦，快看浮窗喵✨" if ok else "呜，这次查攻略出了点小状况喵…", 3.5
                 )
             )
+            self._game_guide_win.cleanup_requested.connect(self.run_memory_cleanup)
         return self._game_guide_win
 
     def open_game_guide_with_screenshot(self) -> None:
@@ -557,6 +561,31 @@ class PetApplicationCoordinator(QObject):
         self._ensure_game_guide_window().open_with_context(
             CaptureContext(window_title=title, image_path=None)
         )
+
+    def run_memory_cleanup(self) -> None:
+        """后台安全清理闲置内存与本地 AI 显存，并通过气泡/浮窗播报结果。"""
+        if self._cleanup_worker is not None and self._cleanup_worker.isRunning():
+            return
+        self._pet.show_bubble("🧹 正在安全清理闲置内存与显存，稍等两秒喵~", 3.0)
+        if self._game_guide_win is not None and self._game_guide_win.isVisible():
+            self._game_guide_win.show_status_message("🧹 正在安全清理闲置内存与显存...")
+
+        self._cleanup_worker = MemoryCleanupWorker(parent=self)
+        self._cleanup_worker.completed.connect(self._on_memory_cleanup_completed)
+        self._cleanup_worker.failed.connect(self._on_memory_cleanup_failed)
+        self._cleanup_worker.start()
+
+    def _on_memory_cleanup_completed(self, report: CleanupReport) -> None:
+        summary = report.format_summary()
+        self._pet.show_bubble(summary, 6.0)
+        if self._game_guide_win is not None and self._game_guide_win.isVisible():
+            self._game_guide_win.show_status_message(summary)
+
+    def _on_memory_cleanup_failed(self, err: str) -> None:
+        msg = f"⚠️ 内存清理出错：{err}"
+        self._pet.show_bubble(msg, 4.5)
+        if self._game_guide_win is not None and self._game_guide_win.isVisible():
+            self._game_guide_win.show_status_message(msg)
 
     # ==================== Silent Update Check ====================
 

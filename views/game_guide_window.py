@@ -102,6 +102,7 @@ class GameGuideWindow(QWidget):
 
     query_started = Signal()
     query_finished = Signal(bool)
+    cleanup_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -156,6 +157,12 @@ class GameGuideWindow(QWidget):
         self._btn_recapture.setToolTip("重新截取当前画面 (Alt+Q)")
         self._btn_recapture.clicked.connect(self._on_recapture_clicked)
         header.addWidget(self._btn_recapture)
+
+        self._btn_cleanup = QPushButton("🧹 清理", card)
+        self._btn_cleanup.setObjectName("SubtleBtn")
+        self._btn_cleanup.setToolTip("清理闲置内存并释放 Ollama/ComfyUI 显存")
+        self._btn_cleanup.clicked.connect(self.cleanup_requested.emit)
+        header.addWidget(self._btn_cleanup)
 
         self._btn_copy = QPushButton("📋 复制", card)
         self._btn_copy.setObjectName("SubtleBtn")
@@ -288,6 +295,9 @@ class GameGuideWindow(QWidget):
         title = get_foreground_window_title()
         img = capture_primary_screen()
         self.open_with_context(CaptureContext(window_title=title, image_path=img))
+
+    def show_status_message(self, text: str) -> None:
+        self._status.setText(text)
 
     def _on_copy_clicked(self) -> None:
         if not self._last_answer:
