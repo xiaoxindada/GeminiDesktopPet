@@ -806,6 +806,8 @@ class SettingsWindow(QWidget):
              lambda: "自由漫步" if self._settings.auto_walk else "已固定"),
             (self._PAGE_BEHAVIOR, "打盹模式", "原地睡觉待机", "行为互动",
              lambda: self._on_off(self._settings.doze_mode)),
+            (self._PAGE_BEHAVIOR, "游戏检测自动退出置顶", "游戏启动时退出置顶", "行为互动",
+             lambda: self._on_off(self._settings.game_detect_enabled)),
             (self._PAGE_BEHAVIOR, "反重力悬浮模式", "常驻漂浮", "行为互动",
              lambda: self._on_off(self._settings.anti_gravity_mode)),
             (self._PAGE_BEHAVIOR, "重力下落与 Q 弹着陆", "松手后自然落地", "行为互动",
@@ -999,6 +1001,12 @@ class SettingsWindow(QWidget):
         )
         self._chk_doze = self._make_switch()
         card.add_row(self._chk_doze, "打盹模式", "停止漫步与闲聊，原地睡觉待机")
+        self._chk_game_detect = self._make_switch()
+        card.add_row(
+            self._chk_game_detect,
+            "游戏检测自动退出置顶",
+            "游戏启动时退出置顶，关闭后恢复",
+        )
         self._chk_antigrav = self._make_switch()
         card.add_row(self._chk_antigrav, "反重力悬浮模式", "脱离地面常驻漂浮")
         self._chk_bubble = self._make_switch()
@@ -1569,6 +1577,7 @@ class SettingsWindow(QWidget):
 
             self._chk_sound.setChecked(s.sound_enabled)
             self._chk_sysmon.setChecked(s.system_monitor_enabled)
+            self._chk_game_detect.setChecked(s.game_detect_enabled)
 
             self._chk_antigrav.setChecked(s.anti_gravity_mode)
             self._chk_gravity.setChecked(s.gravity_enabled)
@@ -1676,6 +1685,7 @@ class SettingsWindow(QWidget):
         s.show_speech_bubble = self._chk_bubble.isChecked()
         s.sound_enabled = self._chk_sound.isChecked()
         s.system_monitor_enabled = self._chk_sysmon.isChecked()
+        s.game_detect_enabled = self._chk_game_detect.isChecked()
 
         s.auto_walk = not self._chk_pin.isChecked()
         s.doze_mode = self._chk_doze.isChecked()

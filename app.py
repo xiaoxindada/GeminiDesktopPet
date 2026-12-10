@@ -24,6 +24,7 @@ from services.antigravity_watcher_service import AntigravityWatcherService
 from services.app_follow_service import AppFollowService
 from services.app_logger import AppLogger
 from services.character_profile_service import CharacterProfileService
+from services.game_detection_service import GameDetectionService
 from services.gemini_chat_service import GeminiChatService
 from services.settings_service import SettingsService
 from services.sound_service import SoundService
@@ -56,6 +57,9 @@ from views import (
 
 
 _SHUTDOWN_WORKER_TIMEOUT_S = 2.5
+# 检测到游戏运行时先短暂保留置顶展示提示气泡，再退到游戏窗口后方
+_GAME_DETECTED_BUBBLE_DURATION_S = 2.6
+_GAME_DETECTED_TOPMOST_DELAY_MS = 2600
 
 
 class _IpcSignalBridge(QObject):
@@ -153,6 +157,15 @@ class PetApplicationCoordinator(QObject):
                 bool(self._settings.follow_antigravity_cli),
             )
         )
+        self._game_mode_active = False
+        self._game_mode_hwnd = 0
+        self._game_topmost_applied = False
+        self._game_topmost_delay_timer = QTimer(self)
+        self._game_topmost_delay_timer.setSingleShot(True)
+        self._game_topmost_delay_timer.timeout.connect(self._apply_pending_game_topmost)
+        self._game_detector = GameDetectionService(
+            enabled_provider=lambda: bool(self._settings.game_detect_enabled)
+        )
 
         # 子窗口引用缓存
         self._quota_win: Optional[QuotaWindow] = None
@@ -186,6 +199,9 @@ class PetApplicationCoordinator(QObject):
             self._show_pet_with_wake_greeting(self._woken_by)
         else:
             self._pet.show()
+
+        # 窗口可见后再启动游戏检测，确保桌宠启动时若游戏已在运行能立即弹出提示气泡并退置顶
+        self._start_game_detector()
 
         # 启动后 4 秒静默检查 GitHub Releases 更新
         QTimer.singleShot(4000, self._start_silent_update_check)
@@ -282,6 +298,49 @@ class PetApplicationCoordinator(QObject):
         self._watcher.on_antigravity_cli_started = self._on_antigravity_cli_started
         self._watcher.start()
 
+    def _start_game_detector(self) -> None:
+        self._game_detector.on_game_state_changed = self._on_game_state_changed
+        self._game_detector.start()
+
+    def _apply_game_topmost_suppression(self, suppressed: bool, behind_hwnd: int = 0) -> None:
+        self._game_topmost_applied = bool(suppressed)
+        self._pet.set_topmost_suppressed(self._game_topmost_applied, behind_hwnd=behind_hwnd)
+        if self._quota_win is not None:
+            self._quota_win.set_topmost_suppressed(
+                self._game_topmost_applied, behind_hwnd=behind_hwnd
+            )
+
+    def _apply_pending_game_topmost(self) -> None:
+        if not self._game_mode_active:
+            return
+        self._apply_game_topmost_suppression(True, behind_hwnd=self._game_mode_hwnd)
+
+    def _on_game_state_changed(
+        self, is_active: bool, entered: bool, process_name: str, game_hwnd: int
+    ) -> None:
+        self._game_mode_active = bool(is_active)
+        self._game_mode_hwnd = int(game_hwnd) if is_active else 0
+
+        if not self._game_mode_active:
+            self._game_topmost_delay_timer.stop()
+            self._apply_game_topmost_suppression(False, behind_hwnd=0)
+            return
+
+        if entered:
+            # 游戏启动（或桌宠启动时游戏已在运行）：先展示一次提示气泡，随后自动退出始终置顶
+            shown = self._pet.show_game_detected_bubble(
+                process_name, duration_sec=_GAME_DETECTED_BUBBLE_DURATION_S
+            )
+            if shown:
+                self._game_topmost_delay_timer.start(_GAME_DETECTED_TOPMOST_DELAY_MS)
+                return
+            self._apply_game_topmost_suppression(True, behind_hwnd=self._game_mode_hwnd)
+            return
+
+        # 同一游戏运行期间主窗口句柄就绪/更新时，不重复弹气泡，仅在延迟结束后同步退到游戏后方
+        if not self._game_topmost_delay_timer.isActive():
+            self._apply_game_topmost_suppression(True, behind_hwnd=self._game_mode_hwnd)
+
     def _on_antigravity_started(self) -> None:
         AppLogger.info("Watcher", "Watcher detected Antigravity started.")
         if self._settings.follow_antigravity:
@@ -335,6 +394,7 @@ class PetApplicationCoordinator(QObject):
             )
 
     def _sync_all_views_from_settings(self) -> None:
+        self._game_detector.reset_if_disabled()
         self._pet.apply_settings_to_window()
         if self._settings_win is not None and self._settings_win.isVisible():
             self._settings_win.sync_from_settings(force=False)
@@ -358,6 +418,9 @@ class PetApplicationCoordinator(QObject):
         else:
             self._quota_win.set_anchor(self._pet)
             self._quota_win.set_auto_close_enabled(True)
+        self._quota_win.set_topmost_suppressed(
+            self._game_topmost_applied, behind_hwnd=self._game_mode_hwnd
+        )
         self._quota_win.show_loading_card()
         self._quota_win.start_refresh(show_loading_if_empty=False)
         self._quota_win.ensure_on_top()
@@ -561,6 +624,8 @@ class PetApplicationCoordinator(QObject):
                 self._ipc_thread.join()
             self._ipc_stop_event.close()
             self._watcher.dispose()
+            self._game_topmost_delay_timer.stop()
+            self._game_detector.dispose()
 
             for win in open_windows:
                 win.close()

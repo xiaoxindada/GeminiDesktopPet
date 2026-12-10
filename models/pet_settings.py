@@ -327,6 +327,8 @@ class PetSettings:
     sound_enabled: bool = True
     particles_enabled: bool = True
     system_monitor_enabled: bool = True
+    # 游戏检测：检测到游戏启动时弹气泡提示并自动退出始终置顶，游戏关闭后恢复
+    game_detect_enabled: bool = True
     show_speech_bubble: bool = True
     follow_antigravity: bool = True
     follow_antigravity_cli: bool = True

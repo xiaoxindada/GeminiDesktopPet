@@ -29,9 +29,11 @@ _WAIT_TIMEOUT = 0x00000102
 _WAIT_FAILED = 0xFFFFFFFF
 
 _GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
 
 _HWND_TOPMOST = -1
 _HWND_NOTOPMOST = -2
+_HWND_BOTTOM = 1
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
@@ -108,6 +110,8 @@ _user32.GetForegroundWindow.argtypes = []
 _user32.GetForegroundWindow.restype = wintypes.HWND
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.IsWindow.argtypes = [wintypes.HWND]
+_user32.IsWindow.restype = wintypes.BOOL
 _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 _user32.AttachThreadInput.restype = wintypes.BOOL
 _user32.IsIconic.argtypes = [wintypes.HWND]
@@ -280,6 +284,29 @@ def move_windows_atomically(moves: Iterable[tuple[int, int, int]]) -> bool:
             if not hdwp:
                 return False
         return bool(_user32.EndDeferWindowPos(hdwp))
+    except Exception:
+        return False
+
+
+def set_window_topmost(hwnd: int, topmost: bool, *, behind_hwnd: int = 0) -> bool:
+    """无闪烁切换窗口置顶状态；退出置顶时退到目标窗口下方，避免挡住无边框全屏游戏。"""
+    if not hwnd or sys.platform != "win32":
+        return False
+    flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+    try:
+        if topmost:
+            return bool(_user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, flags))
+        ok = bool(_user32.SetWindowPos(hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0, flags))
+        # 仅用 HWND_NOTOPMOST 会把窗口停在普通窗口最前，仍可能压在无边框游戏上；
+        # 目标是非置顶窗口时紧贴其后，若目标已提权（UIPI）或自身置顶则回落到 HWND_BOTTOM。
+        placed = False
+        if behind_hwnd and behind_hwnd != hwnd and _user32.IsWindow(behind_hwnd):
+            behind_ex = int(_user32.GetWindowLongPtrW(behind_hwnd, _GWL_EXSTYLE))
+            if not (behind_ex & _WS_EX_TOPMOST):
+                placed = bool(_user32.SetWindowPos(hwnd, behind_hwnd, 0, 0, 0, 0, flags))
+        if not placed:
+            placed = bool(_user32.SetWindowPos(hwnd, _HWND_BOTTOM, 0, 0, 0, 0, flags))
+        return ok and placed
     except Exception:
         return False
 

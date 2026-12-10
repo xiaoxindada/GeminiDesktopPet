@@ -27,6 +27,7 @@ from services.antigravity_quota_service import (
     QuotaSnapshot,
 )
 from services.tray_icon_service import TrayIconService
+from services.win32_ipc import set_window_topmost
 
 
 class _QuotaFetchWorker(QThread):
@@ -64,6 +65,8 @@ class QuotaWindow(QWidget):
         self._worker: Optional[_QuotaFetchWorker] = None
         self._last_snapshot: Optional[QuotaSnapshot] = None
         self._full_meta_text: str = "套餐 -  ·  --:--"
+        self._topmost_suppressed: bool = False
+        self._topmost_behind_hwnd: int = 0
 
         self.setWindowTitle("✦ Antigravity 剩余额度")
         self.setWindowIcon(TrayIconService.load_app_icon())
@@ -257,9 +260,28 @@ class QuotaWindow(QWidget):
         )
         return btn
 
-    def ensure_on_top(self) -> None:
-        """保持额度卡片位于桌宠前方。"""
+    def set_topmost_suppressed(self, suppressed: bool, behind_hwnd: int = 0) -> None:
+        """同步游戏模式下的置顶抑制状态，防止额度卡片覆盖前台游戏。"""
+        self._topmost_suppressed = bool(suppressed)
+        self._topmost_behind_hwnd = int(behind_hwnd) if self._topmost_suppressed else 0
         if not self.isVisible():
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        if self._topmost_suppressed:
+            set_window_topmost(hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
+        else:
+            set_window_topmost(hwnd, True)
+
+    def ensure_on_top(self) -> None:
+        """保持额度卡片位于桌宠前方（游戏模式退出置顶时不强行拉回顶层）。"""
+        if not self.isVisible():
+            return
+        if self._topmost_suppressed:
+            hwnd = int(self.winId())
+            if hwnd:
+                set_window_topmost(hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
             return
         self.raise_()
 

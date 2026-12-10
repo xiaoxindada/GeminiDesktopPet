@@ -156,6 +156,7 @@ _SETTINGS_SCHEMA: tuple[_SettingFieldSpec, ...] = (
     _SettingFieldSpec("sound_enabled", "behavior", "sound_enabled", _parse_bool, bool),
     _SettingFieldSpec("particles_enabled", "behavior", "particles_enabled", _parse_bool, bool),
     _SettingFieldSpec("system_monitor_enabled", "behavior", "system_monitor_enabled", _parse_bool, bool),
+    _SettingFieldSpec("game_detect_enabled", "behavior", "game_detect_enabled", _parse_bool, bool),
     _SettingFieldSpec("follow_antigravity", "behavior", "follow_antigravity", _parse_bool, bool),
     _SettingFieldSpec("follow_antigravity_cli", "behavior", "follow_antigravity_cli", _parse_bool, bool),
     _SettingFieldSpec("follow_gemini_app", "behavior", "follow_gemini_app", _parse_bool, bool),
