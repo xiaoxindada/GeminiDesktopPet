@@ -97,7 +97,8 @@ def _collect_visible_main_window_pids() -> set[int]:
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         try:
-            if _user32.IsWindowVisible(hwnd) and _user32.GetWindow(hwnd, _GW_OWNER) == 0:
+            # ctypes 中 GetWindow 返回 wintypes.HWND（c_void_p），无宿主时为 None 而非 0，需按真值判断
+            if _user32.IsWindowVisible(hwnd) and not _user32.GetWindow(hwnd, _GW_OWNER):
                 pid = wintypes.DWORD(0)
                 _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 if pid.value:

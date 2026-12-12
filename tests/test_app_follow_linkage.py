@@ -381,6 +381,8 @@ def test_manual_exit_releases_main_mutex_before_handoff_and_wakes_on_relaunch(tm
         _ipc_thread=None,
         _follow_service=follow_service,
         _watcher=Mock(),
+        _game_topmost_delay_timer=Mock(),
+        _game_detector=Mock(),
         _tray=Mock(),
         _sound=Mock(),
         _main_mutex=main_mutex,
@@ -434,6 +436,8 @@ def test_exit_skips_respawn_when_follow_disabled_updating_or_stop_all() -> None:
             _ipc_thread=None,
             _follow_service=follow_service,
             _watcher=Mock(),
+            _game_topmost_delay_timer=Mock(),
+            _game_detector=Mock(),
             _tray=Mock(),
             _sound=Mock(),
             _main_mutex=Mock(),
@@ -563,3 +567,38 @@ def test_decoupled_watcher_auto_exits_when_target_exe_removed(tmp_path, monkeypa
     monkeypatch.setattr(follow, "Win32Mutex", Mock(return_value=mutex2))
     assert follow.AppFollowService.run_follow_watcher_core(options) == 0
     mutex2.acquire.assert_not_called()
+
+
+def test_collect_visible_main_window_pids_accepts_ctypes_none_owner(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from services import followed_app_probe as probe
+
+    # 真实 ctypes GetWindow(hwnd, GW_OWNER) 无宿主时返回 None 而非 0
+    fake_windows = [
+        (1001, True, None, 4100),   # 无宿主可见主窗（ctypes 返回 None）
+        (1002, True, 0, 4200),      # 无宿主可见主窗（返回 0）
+        (1003, True, 1001, 4300),   # 有宿主弹窗，应忽略
+        (1004, False, None, 4400),  # 不可见窗口，应忽略
+    ]
+    by_hwnd = {hwnd: (vis, owner, pid) for hwnd, vis, owner, pid in fake_windows}
+
+    def fake_enum_windows(cb, lparam):
+        for hwnd, *_ in fake_windows:
+            if not cb(hwnd, lparam):
+                break
+        return 1
+
+    def fake_get_pid(hwnd, pid_ptr):
+        pid_ptr._obj.value = by_hwnd[hwnd][2]
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        EnumWindows=fake_enum_windows,
+        IsWindowVisible=lambda hwnd: 1 if by_hwnd[hwnd][0] else 0,
+        GetWindow=lambda hwnd, cmd: by_hwnd[hwnd][1],
+        GetWindowThreadProcessId=fake_get_pid,
+    )
+    monkeypatch.setattr(probe, "_user32", fake_user32)
+    monkeypatch.setattr(probe, "_WNDENUMPROC", lambda fn: fn)
+
+    assert probe._collect_visible_main_window_pids() == {4100, 4200}
