@@ -1814,29 +1814,45 @@ class PetWindow(QWidget):
         self.show_bubble(message, duration_sec, force=True)
         return True
 
+    @staticmethod
+    def _native_hwnd_if_created(widget: QWidget) -> int:
+        """仅在窗口可见或已创建原生句柄时返回 HWND，避免隐藏状态下触发浮窗冷创建。"""
+        if not widget.isVisible() and not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            return 0
+        return int(widget.winId())
+
+    @staticmethod
+    def _widget_wants_topmost(widget: QWidget) -> bool:
+        """仅在窗口保留始终置顶标志时才允许恢复 Win32 置顶属性。"""
+        return bool(widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+
+    def _apply_widget_topmost(self, widget: QWidget, hwnd: int) -> None:
+        if not hwnd:
+            return
+        if self._topmost_suppressed:
+            set_window_topmost(hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
+        elif self._widget_wants_topmost(widget):
+            set_window_topmost(hwnd, True)
+
     def _sync_window_topmost(self) -> None:
         """通过 Win32 SetWindowPos 无闪烁同步桌宠与气泡的置顶层级。"""
-        pet_hwnd = int(self.winId()) if self.isVisible() else 0
-        bubble_hwnd = int(self._speech_bubble.winId()) if self._speech_bubble.isVisible() else 0
-        if self._topmost_suppressed:
-            if pet_hwnd:
-                set_window_topmost(pet_hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
-            if bubble_hwnd:
-                set_window_topmost(bubble_hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
-        else:
-            if pet_hwnd:
-                set_window_topmost(pet_hwnd, True)
-            if bubble_hwnd:
-                set_window_topmost(bubble_hwnd, True)
+        # 即使窗口当前隐藏，只要已创建原生句柄也同步更新 WS_EX_TOPMOST，
+        # 避免游戏退出时跳过隐藏浮窗导致后续 show()+raise_() 永久丢失置顶。
+        pet_hwnd = self._native_hwnd_if_created(self)
+        bubble_hwnd = self._native_hwnd_if_created(self._speech_bubble)
+        self._apply_widget_topmost(self, pet_hwnd)
+        self._apply_widget_topmost(self._speech_bubble, bubble_hwnd)
 
     def _apply_win32_extended_styles(self) -> None:
         hwnd = int(self.winId())
         if not hwnd:
             return
         _ensure_tool_window_ex_style(hwnd)
-        self._sync_bubble_window_styles()
-        if self._topmost_suppressed:
-            self._sync_window_topmost()
+        if self._speech_bubble.isVisible():
+            bubble_hwnd = int(self._speech_bubble.winId())
+            if bubble_hwnd:
+                _ensure_tool_window_ex_style(bubble_hwnd)
+        self._sync_window_topmost()
         self.visual_bounds_changed.emit()
 
     def _sync_bubble_window_styles(self) -> None:
@@ -1846,8 +1862,7 @@ class PetWindow(QWidget):
         if not bubble_hwnd:
             return
         _ensure_tool_window_ex_style(bubble_hwnd)
-        if self._topmost_suppressed:
-            set_window_topmost(bubble_hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
+        self._apply_widget_topmost(self._speech_bubble, bubble_hwnd)
 
     def _update_dock_alignment(self) -> None:
         # 贴边状态变化后气泡需要重新贴近精灵摆放

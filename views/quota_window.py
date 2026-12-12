@@ -260,28 +260,38 @@ class QuotaWindow(QWidget):
         )
         return btn
 
-    def set_topmost_suppressed(self, suppressed: bool, behind_hwnd: int = 0) -> None:
-        """同步游戏模式下的置顶抑制状态，防止额度卡片覆盖前台游戏。"""
-        self._topmost_suppressed = bool(suppressed)
-        self._topmost_behind_hwnd = int(behind_hwnd) if self._topmost_suppressed else 0
-        if not self.isVisible():
-            return
-        hwnd = int(self.winId())
+    def _native_hwnd_if_created(self) -> int:
+        """仅在窗口可见或已创建原生句柄时返回 HWND，避免隐藏状态下触发无谓句柄创建。"""
+        if not self.isVisible() and not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            return 0
+        return int(self.winId())
+
+    def _wants_topmost(self) -> bool:
+        """仅在窗口保留始终置顶标志时才允许恢复 Win32 置顶属性。"""
+        return bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+
+    def _sync_topmost_state(self) -> None:
+        """通过 Win32 SetWindowPos 同步额度卡片置顶状态，避免隐藏后重新显示永久丢失置顶。"""
+        hwnd = self._native_hwnd_if_created()
         if not hwnd:
             return
         if self._topmost_suppressed:
             set_window_topmost(hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
-        else:
+        elif self._wants_topmost():
             set_window_topmost(hwnd, True)
+
+    def set_topmost_suppressed(self, suppressed: bool, behind_hwnd: int = 0) -> None:
+        """同步游戏模式下的置顶抑制状态，防止额度卡片覆盖前台游戏。"""
+        self._topmost_suppressed = bool(suppressed)
+        self._topmost_behind_hwnd = int(behind_hwnd) if self._topmost_suppressed else 0
+        self._sync_topmost_state()
 
     def ensure_on_top(self) -> None:
         """保持额度卡片位于桌宠前方（游戏模式退出置顶时不强行拉回顶层）。"""
         if not self.isVisible():
             return
+        self._sync_topmost_state()
         if self._topmost_suppressed:
-            hwnd = int(self.winId())
-            if hwnd:
-                set_window_topmost(hwnd, False, behind_hwnd=self._topmost_behind_hwnd)
             return
         self.raise_()
 
