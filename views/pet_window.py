@@ -5678,8 +5678,12 @@ class PetWindow(QWidget):
             conversation = None
             try:
                 conversation = self._ag_sync_service.latest_conversation()
+                if conversation is not None and conversation.messages and not self._ag_mirror_active:
+                    # 建基线要逐个探测会话库，一并在后台完成，连接瞬间不卡画面
+                    self._ag_collector.watch(conversation)
             except Exception as exc:
                 AppLogger.warn("ChatSync", f"后台探测反重力会话失败：{exc}")
+                conversation = None
             self._ag_silent_connect_ready.emit(conversation)
 
         threading.Thread(
@@ -5697,14 +5701,18 @@ class PetWindow(QWidget):
             or conversation is None
             or not getattr(conversation, "messages", None)
         ):
+            if not self._ag_mirror_active and self._ag_collector.is_watching:
+                self._ag_collector.reset()
             return
         self._bind_antigravity_conversation(conversation, silent=True)
 
     def _bind_antigravity_conversation(self, conversation, *, silent: bool) -> None:
         self._ag_mirror_active = True
         self._ag_current_source_id = conversation.source_id
-        self._ag_collector.reset()
-        self._ag_collector.watch(conversation)
+        # 播报未开启时采集器必为空闲；此刻已绑定说明后台探测线程刚建好基线，直接沿用
+        if not (silent and self._ag_collector.is_watching):
+            self._ag_collector.reset()
+            self._ag_collector.watch(conversation)
         self._ag_playback.clear()
         self._ag_last_shown = 0.0
         self._ag_last_replace = 0.0
@@ -5837,6 +5845,7 @@ class PetWindow(QWidget):
                 and not self._ag_playback
                 and self._ag_pending_replace is None
                 and not self._ag_collector.working_ids
+                and not self._ag_sync_state.has_changes_since(self._ag_baseline)
             ):
                 self._apply_sync_working_snapshot(
                     set(), completed=False, has_pending_events=False

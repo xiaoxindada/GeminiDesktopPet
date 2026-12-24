@@ -163,21 +163,22 @@ class AntigravityChatCollector:
     @property
     def stats(self) -> str:
         """诊断用：当前绑定的库、基线长度与记账的文件尺寸。"""
-        with self._lock:
-            name = Path(self._path).name[:8] if self._path else "-"
-            return f"lib={name} snap={len(self._snapshot)} size={self._stamp[1]}"
+        path = self._path
+        name = Path(path).name[:8] if path else "-"
+        return f"lib={name} snap={len(self._snapshot)} size={self._stamp[1]}"
 
     @property
     def is_watching(self) -> bool:
         """是否已绑定至少一个真实会话库进行轮询。"""
-        with self._lock:
-            return self._path is not None
+        return self._path is not None
 
     @property
     def working_ids(self) -> tuple[str, ...]:
-        """当前所有仍在工作中的会话标识集合。"""
-        with self._lock:
-            return tuple(sorted(self._working_sessions))
+        """最近一次公布的工作中会话标识。
+
+        采集线程扫描目录时会持锁数十毫秒，界面线程每拍都要读这里，因此只读不可变快照、绝不等锁。
+        """
+        return self._published_working or ()
 
     @staticmethod
     def _read_stamp(path: str) -> Optional[tuple[int, int, int, int]]:
@@ -441,8 +442,11 @@ class AntigravityChatCollector:
         active = tuple(sorted(self._working_sessions))
         if active == self._published_working:
             return
-        self._published_working = active
+        # 开工先更新快照、收工先写叶子：界面看到「无人工作」时，完成事件必定已可消费，不会被兜底巡检抢先清掉
+        if active:
+            self._published_working = active
         self._state.write("work", {"active_ids": list(active), "completed": completed})
+        self._published_working = active
 
     def _bind(
         self,

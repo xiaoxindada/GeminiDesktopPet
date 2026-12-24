@@ -37,6 +37,10 @@ class ChatSyncState:
         with self._lock:
             return {name: leaf.counter for name, leaf in self._leaves.items()}
 
+    def has_changes_since(self, baseline: dict[str, int]) -> bool:
+        """基线之后是否还有未消费的变化。"""
+        return self.counters() != baseline
+
     def take_since(self, baseline: dict[str, int]) -> list[tuple[str, object]]:
         """返回基线之后变化过的叶子，并就地推进基线。"""
         with self._lock:

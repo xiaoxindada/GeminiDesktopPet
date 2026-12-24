@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -320,6 +321,19 @@ class TestAntigravityChatCollector(unittest.TestCase):
             )
         self.assertTrue(status["status"]["switched"])
         self.assertEqual(status["status"]["title"], "新的会话")
+
+    def test_ui_reads_never_wait_for_collector_scan(self) -> None:
+        """后台采集长时间持锁扫描目录时，界面线程读取状态必须立即返回，否则会整帧卡住。"""
+        collector = AntigravityChatCollector(self.service, self.state)
+        done = threading.Event()
+
+        def _read_from_ui() -> None:
+            _ = (collector.is_watching, collector.working_ids, collector.stats)
+            done.set()
+
+        with collector._lock:
+            threading.Thread(target=_read_from_ui, daemon=True).start()
+            self.assertTrue(done.wait(timeout=2.0))
 
     def test_concurrent_working_sessions_wait_until_all_finish(self) -> None:
         # 历史未完成会话（基线前已存在且无新写入）不应被误判为正在工作。
