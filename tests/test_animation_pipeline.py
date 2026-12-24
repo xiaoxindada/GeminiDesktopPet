@@ -1056,6 +1056,88 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
         finally:
             mgr.dispose()
 
+    def test_partial_stage_repaint_matches_full_repaint(self) -> None:
+        """局部重绘与整窗重绘必须逐像素一致：不得裁掉头发、尾巴、脚，也不得留下残影。"""
+        dpr = 1.5
+        mgr = SpriteManager()
+        try:
+            mgr.preload_all()
+            for style in (PetStyleMode.CHIBI, PetStyleMode.STANDARD):
+                with self.subTest(style=style), tempfile.TemporaryDirectory() as tmp:
+                    pet = PetWindow(
+                        PetSettings(
+                            style_mode=style, auto_walk=False, chat_sync_enabled=False, show_speech_bubble=False
+                        ),
+                        Mock(settings_path=Path(tmp) / "settings.json"),
+                        mgr,
+                        SoundService(),
+                        SystemMonitorService(),
+                        GeminiChatService(),
+                    )
+                    pet._get_work_area = lambda _cx, _cy: QRect(0, 0, 1000, 900)  # type: ignore[method-assign]
+                    pet._frame_timer.stop()
+                    pet._ai_timer.stop()
+                    canvas = pet._stage_canvas
+                    # 未显示的窗口不会触发布局，手动铺满舞台
+                    canvas.setGeometry(pet.rect())
+                    requested: list[QRect] = []
+                    canvas.update = lambda region=None: requested.append(region or canvas.rect())
+                    canvas.repaint = canvas.update
+
+                    def render(image: QImage, region: QRect) -> None:
+                        painter = QPainter(image)
+                        painter.setClipRect(region)
+                        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                        painter.fillRect(region, Qt.GlobalColor.transparent)
+                        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                        pet._paint_stage(painter)
+                        painter.end()
+
+                    def blank() -> QImage:
+                        image = QImage(
+                            int(pet.width() * dpr), int(pet.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied
+                        )
+                        image.setDevicePixelRatio(dpr)
+                        image.fill(0)
+                        return image
+
+                    try:
+                        pet._override_pose = None
+                        pet._refresh_sprite_visual()
+                        pet.move(560, 300)
+                        screen = blank()
+                        render(screen, canvas.rect())
+                        partial = skipped = 0
+                        for frame in range(330):
+                            if frame == 40:
+                                pet._start_walking(1)
+                            elif frame == 230:
+                                pet._stop_walking(immediate=False)
+                            elif frame == 300:
+                                pet._spawn_star_burst(pet.width() * 0.5, pet.height() * 0.5, 4)
+                            requested.clear()
+                            pet._last_tick_utc = datetime.now(timezone.utc) - timedelta(seconds=0.016)
+                            pet._frame_timer_tick()
+                            if not requested:
+                                skipped += 1
+                                continue
+                            region = requested[0]
+                            for extra in requested[1:]:
+                                region = region.united(extra)
+                            partial += region != canvas.rect()
+                            render(screen, region)
+                            full = blank()
+                            render(full, canvas.rect())
+                            self.assertTrue(screen == full, f"第 {frame} 帧局部重绘与整窗重绘不一致")
+                        self.assertGreater(partial, 150)
+                        self.assertGreater(skipped, 5)
+                    finally:
+                        pet.close()
+        finally:
+            mgr.dispose()
+
     def test_throw_bounces_at_visible_sprite_screen_edges(self) -> None:
         mgr = SpriteManager()
         try:

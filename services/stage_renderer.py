@@ -175,6 +175,27 @@ def draw_pixmap_bent(
     painter.setWorldTransform(base)
 
 
+def stage_content_bounds(
+    sprite_rect: QRectF,
+    pivot: tuple[float, float],
+    transform: TransformSnapshot,
+    *,
+    uses_rig: bool,
+) -> QRectF:
+    """角色在舞台上实际可能着色的范围，用于只重绘该区域。"""
+    rect = QRectF(sprite_rect)
+    if uses_rig:
+        # 摆臂、迈步与头发尾巴会伸出立绘矩形，按身高预留余量
+        reach = rect.height() * 0.30
+        rect.adjust(-reach, -reach * 0.25, reach, reach * 0.25)
+    matrix = QTransform()
+    matrix.translate(pivot[0] + transform.trans_x, pivot[1] + transform.trans_y)
+    matrix.rotate(transform.angle)
+    matrix.scale(transform.facing_sign * transform.scale_x, transform.scale_y)
+    matrix.translate(-pivot[0], -pivot[1])
+    return matrix.mapRect(rect)
+
+
 def _rotate_about(
     painter: QPainter,
     pivot: tuple[float, float],

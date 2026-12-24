@@ -108,6 +108,7 @@ from services.stage_renderer import (
     StageCrossfader,
     VisualRenderSlot,
     compute_local_sprite_rect,
+    stage_content_bounds,
 )
 from services.system_monitor_service import SystemMetrics, SystemMonitorService
 from services.win32_ipc import (
@@ -288,6 +289,24 @@ class _ChatModelsDiscoveryWorker(QThread):
             self.completed.emit(models, "", self._explicit)
         except Exception as exc:
             self.completed.emit([], str(exc), self._explicit)
+
+
+# 待机画面相对上次绘制的位移小于该值（物理像素）时肉眼不可见，不重绘
+_STAGE_STILL_PX = 0.08
+# 局部重绘区域按 4 逻辑像素对齐，使 125% / 150% / 175% 缩放下边界都落在整数物理像素上
+_STAGE_DIRTY_GRID = 4
+
+
+@dataclass(frozen=True)
+class _PaintedStage:
+    """已呈现到窗口上的舞台内容，用于判断下一帧要不要画、画哪一块。"""
+
+    slot_key: str
+    frame_key: int
+    uses_rig: bool
+    sprite_rect: QRectF
+    transform: TransformSnapshot
+    bounds: QRectF
 
 
 class _PetStageCanvas(QWidget):
@@ -689,6 +708,8 @@ class PetWindow(QWidget):
         self._frame_next_deadline_perf: Optional[float] = None
         # 帧循环已对齐的屏幕刷新周期；0 表示未对齐，按定时器实际间隔推进
         self._frame_refresh_s = 0.0
+        # 最近一次画到窗口上的内容；None 表示画面含粒子等铺满舞台的效果，下一帧须整窗重绘
+        self._painted_stage: Optional[_PaintedStage] = None
         self._frame_loop_active = False
         self._high_res_timer_active = False
         self._applied_window_opacity: Optional[float] = None
@@ -2886,11 +2907,12 @@ class PetWindow(QWidget):
             self._move_pet_and_bubble(pending_move[0], pending_move[1])
             if was_falling_this_tick and not self._is_falling:
                 self.visual_bounds_changed.emit()
-        if pending_move is not None and (was_falling_this_tick or self._is_walking) and self.isVisible():
-            # 位移帧同步重绘，让 SetWindowPos/DeferWindowPos 与带亚像素补偿的 UpdateLayeredWindow 同帧提交，消除微抖
-            self._stage_canvas.repaint()
-        else:
-            self._stage_canvas.update()
+        # 位移帧同步重绘，让 SetWindowPos/DeferWindowPos 与带亚像素补偿的 UpdateLayeredWindow 同帧提交，消除微抖
+        self._refresh_stage(
+            immediate=pending_move is not None
+            and (was_falling_this_tick or self._is_walking)
+            and self.isVisible()
+        )
         self._set_high_res_timer_enabled(
             self.isVisible() and (self._is_walking or self._is_falling or self._is_dragging)
         )
@@ -3047,7 +3069,12 @@ class PetWindow(QWidget):
         hit_rect = hit_rect.adjusted(-6.0, -6.0, 6.0, 6.0).intersected(
             QRectF(0.0, 0.0, float(self.width()), float(self.height()))
         )
-        painter.fillRect(hit_rect, QColor(0, 0, 0, 1))
+        # 画布此时全空，整数矩形直接覆盖写入即可，无需抗锯齿混合
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(hit_rect.toAlignedRect(), QColor(0, 0, 0, 1))
+        painter.restore()
 
         pivot_x, pivot_y = PetStageRenderer.pivot_for_rect(
             sprite_rect, self._settings.docked_side, anchor_x
@@ -3119,6 +3146,75 @@ class PetWindow(QWidget):
             )
 
         PetStageRenderer.paint_particles(painter, self._particle_system.particles)
+        self._painted_stage = (
+            None
+            if outgoing is not None or show_dizzy_halo or self._particle_system.particles
+            else self._describe_stage(frame, sprite_rect)
+        )
+
+    def _describe_stage(self, frame: Optional[QPixmap], sprite_rect: QRectF) -> _PaintedStage:
+        uses_rig = self._use_std_walk_rig or self._use_chibi_walk_rig
+        pivot = PetStageRenderer.pivot_for_rect(
+            sprite_rect, self._settings.docked_side, self._active_anchor_x(frame)
+        )
+        transform = self._final_transform
+        bounds = stage_content_bounds(sprite_rect, pivot, transform, uses_rig=uses_rig)
+        # 并入点击底色所占范围（含 6px 外扩）
+        for rect in (sprite_rect, sprite_rect.translated(transform.trans_x, transform.trans_y)):
+            bounds = bounds.united(rect.adjusted(-7.0, -7.0, 7.0, 7.0))
+        return _PaintedStage(
+            slot_key=getattr(self, "_active_slot_key", ""),
+            frame_key=0 if frame is None else int(frame.cacheKey()),
+            uses_rig=uses_rig,
+            sprite_rect=sprite_rect,
+            transform=transform,
+            bounds=bounds,
+        )
+
+    def _refresh_stage(self, *, immediate: bool) -> None:
+        """按需刷新画布：只重绘角色占用的区域，画面没有可见变化时跳过。"""
+        painted = self._painted_stage
+        canvas = self._stage_canvas
+        if (
+            painted is None
+            or self._particle_system.particles
+            or self._crossfader.outgoing is not None
+            or getattr(self, "_visual_state", None) == PetState.DIZZY
+        ):
+            canvas.repaint() if immediate else canvas.update()
+            return
+        current = self._describe_stage(self._resolve_active_frame(), self._get_local_sprite_rect())
+        if not immediate and self._stage_looks_same(painted, current):
+            return
+        grid = _STAGE_DIRTY_GRID
+        dirty = painted.bounds.united(current.bounds)
+        left = math.floor((dirty.left() - 1.0) / grid) * grid
+        top = math.floor((dirty.top() - 1.0) / grid) * grid
+        right = math.ceil((dirty.right() + 1.0) / grid) * grid
+        bottom = math.ceil((dirty.bottom() + 1.0) / grid) * grid
+        region = QRect(left, top, right - left, bottom - top).intersected(canvas.rect())
+        canvas.repaint(region) if immediate else canvas.update(region)
+
+    def _stage_looks_same(self, before: _PaintedStage, after: _PaintedStage) -> bool:
+        if (
+            after.uses_rig
+            or before.slot_key != after.slot_key
+            or before.frame_key != after.frame_key
+            or before.sprite_rect != after.sprite_rect
+            or before.transform.facing_sign != after.transform.facing_sign
+        ):
+            return False
+        a, b = before.transform, after.transform
+        w, h = after.sprite_rect.width(), after.sprite_rect.height()
+        # 角色轮廓上任意一点位移的上界
+        shift = (
+            abs(a.trans_x - b.trans_x)
+            + abs(a.trans_y - b.trans_y)
+            + abs(a.scale_x - b.scale_x) * w
+            + abs(a.scale_y - b.scale_y) * h
+            + math.radians(abs(a.angle - b.angle)) * (w + h)
+        )
+        return shift * self.devicePixelRatioF() < _STAGE_STILL_PX
 
     def _active_walk_rig(self) -> WalkRigAssets:
         return self._sprites.walk_rig
