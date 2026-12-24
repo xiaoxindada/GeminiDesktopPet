@@ -46,6 +46,7 @@ _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 _winmm = ctypes.WinDLL("winmm", use_last_error=True)
+_dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 _winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
 _winmm.timeBeginPeriod.restype = wintypes.UINT
 _winmm.timeEndPeriod.argtypes = [wintypes.UINT]
@@ -240,6 +241,52 @@ def end_high_res_timer(period_ms: int = 1) -> None:
         _winmm.timeEndPeriod(max(1, int(period_ms)))
     except Exception:
         pass
+
+
+class _DwmTimingInfo(ctypes.Structure):
+    """DWM_TIMING_INFO：只用到前部的刷新周期与最近一次垂直刷新时刻，其余字段仅占位。"""
+
+    _pack_ = 1
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rateRefresh", ctypes.c_uint32 * 2),
+        ("qpcRefreshPeriod", ctypes.c_uint64),
+        ("rateCompose", ctypes.c_uint32 * 2),
+        ("qpcVBlank", ctypes.c_uint64),
+        ("_reserved", ctypes.c_byte * 256),
+    ]
+
+
+def get_dwm_refresh_timing() -> Optional[tuple[float, float]]:
+    """返回 (屏幕刷新周期秒, 距最近一次垂直刷新已过去的秒数)；系统不提供时返回 None。"""
+    info = _DwmTimingInfo()
+    info.cbSize = ctypes.sizeof(_DwmTimingInfo)
+    now, freq = ctypes.c_int64(), ctypes.c_int64()
+    try:
+        if _dwmapi.DwmGetCompositionTimingInfo(None, ctypes.byref(info)) != 0:
+            return None
+        _kernel32.QueryPerformanceCounter(ctypes.byref(now))
+        _kernel32.QueryPerformanceFrequency(ctypes.byref(freq))
+    except (OSError, AttributeError):
+        return None
+    if freq.value <= 0 or info.qpcRefreshPeriod <= 0:
+        return None
+    return (
+        info.qpcRefreshPeriod / freq.value,
+        (now.value - int(info.qpcVBlank)) / freq.value,
+    )
+
+
+def align_delay_to_refresh(delay: float, refresh: float, since_vblank: float) -> float:
+    """把下一帧的等待时长逐步拉向刷新周期的前 1/4 处。
+
+    提交时刻若贴着刷新边界，毫秒级抖动就会造成「停一帧、跳两帧」；离边界足够远则每次刷新恰好一帧。
+    每次只修正一小部分，避免校准本身引入跳帧。
+    """
+    error = (since_vblank + delay - refresh * 0.25) % refresh
+    if error > refresh * 0.5:
+        error -= refresh
+    return delay - error * 0.15
 
 
 def get_window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:

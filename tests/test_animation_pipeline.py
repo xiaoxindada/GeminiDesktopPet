@@ -52,6 +52,7 @@ from services.stage_renderer import (
 )
 from services.system_monitor_service import SystemMonitorService
 from services.walk_gait import CHIBI_GAIT, STD_GAIT, steady_foot
+from services.win32_ipc import align_delay_to_refresh
 from views.pet_window import PetWindow
 
 
@@ -514,6 +515,17 @@ class TestPetPhysics(unittest.TestCase):
             early = steady_foot(0.10, profile).offset
             late = steady_foot(0.50, profile).offset
             self.assertAlmostEqual(early - late, profile.stride_px * 0.40, places=6)
+
+    def test_frame_deadline_converges_away_from_refresh_boundary(self) -> None:
+        """无论从哪个相位开始，帧提交时刻都应收敛到远离刷新边界的位置，且单帧修正量很小。"""
+        for refresh in (1.0 / 60.0, 1.0 / 144.0):
+            for start in range(8):
+                now = refresh * start / 8.0
+                for _ in range(60):
+                    delay = align_delay_to_refresh(refresh, refresh, now % refresh)
+                    self.assertLess(abs(delay - refresh), refresh * 0.08)
+                    now += delay
+                self.assertAlmostEqual((now % refresh) / refresh, 0.25, delta=0.02)
 
 
 class TestActionClipAndStagePipeline(unittest.TestCase):

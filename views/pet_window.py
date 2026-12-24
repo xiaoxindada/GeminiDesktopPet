@@ -111,8 +111,10 @@ from services.stage_renderer import (
 )
 from services.system_monitor_service import SystemMetrics, SystemMonitorService
 from services.win32_ipc import (
+    align_delay_to_refresh,
     begin_high_res_timer,
     end_high_res_timer,
+    get_dwm_refresh_timing,
     get_window_rect,
     move_windows_atomically,
     set_window_topmost,
@@ -685,6 +687,8 @@ class PetWindow(QWidget):
         self._last_tick_perf = time.perf_counter()
         self._frame_target_period_s = 1.0 / 60.0
         self._frame_next_deadline_perf: Optional[float] = None
+        # 帧循环已对齐的屏幕刷新周期；0 表示未对齐，按定时器实际间隔推进
+        self._frame_refresh_s = 0.0
         self._frame_loop_active = False
         self._high_res_timer_active = False
         self._applied_window_opacity: Optional[float] = None
@@ -1421,15 +1425,12 @@ class PetWindow(QWidget):
             AppLogger.error("PetWindow", "异步防抖保存桌宠配置失败", exc)
 
     def _sync_frame_target_period(self) -> None:
-        """按当前屏幕刷新率计算对齐 VSync 的目标帧周期（60~120Hz 1:1，高刷屏取整数分频防拍频抖动）。"""
+        """目标帧周期始终等于当前屏幕的原生刷新周期，不设帧率上限。"""
         screen = self.screen() or QGuiApplication.primaryScreen()
         hz = float(screen.refreshRate()) if screen is not None else 60.0
-        if hz < 30.0 or hz > 480.0:
+        if not 30.0 <= hz <= 1000.0:
             hz = 60.0
-        if hz > 120.5:
-            divisor = max(2, int(math.ceil(hz / 120.0)))
-            hz = hz / float(divisor)
-        self._frame_target_period_s = 1.0 / max(48.0, min(120.0, hz))
+        self._frame_target_period_s = 1.0 / hz
 
     def _set_high_res_timer_enabled(self, enabled: bool) -> None:
         """仅在行走/抛掷/拖拽等连续位移期开启 1ms 时钟，待机或隐藏时立即释放。"""
@@ -1447,7 +1448,10 @@ class PetWindow(QWidget):
         """用单发 deadline 累加器精确调度下一帧，避免重复型 QTimer 频繁 setInterval 触发 23ms 拍频抖动。"""
         if not from_timer or not self._frame_loop_active or self._closing_handled:
             self._frame_next_deadline_perf = None
+            self._frame_refresh_s = 0.0
             return
+        # 换屏或刷新率变化（如插拔电源）后立即跟随
+        self._sync_frame_target_period()
         period = self._frame_target_period_s
         now = time.perf_counter()
         if self._frame_next_deadline_perf is None:
@@ -1456,7 +1460,16 @@ class PetWindow(QWidget):
             self._frame_next_deadline_perf += period
             if self._frame_next_deadline_perf < now - period:
                 self._frame_next_deadline_perf = now + period
-        delay_ms = max(1, min(33, int(round((self._frame_next_deadline_perf - now) * 1000.0))))
+        delay = self._frame_next_deadline_perf - now
+        timing = get_dwm_refresh_timing()
+        # 多屏刷新率不同时系统只报告主节拍，与本屏不符则退回普通定时
+        if timing is not None and abs(timing[0] - period) <= period * 0.03:
+            self._frame_refresh_s = timing[0]
+            delay = align_delay_to_refresh(delay, *timing)
+            self._frame_next_deadline_perf = now + delay
+        else:
+            self._frame_refresh_s = 0.0
+        delay_ms = max(1, min(33, int(round(delay * 1000.0))))
         self._frame_timer.start(delay_ms)
 
     # ==================== Lifecycle Events ====================
@@ -2491,6 +2504,12 @@ class PetWindow(QWidget):
             dt = max(0.001, min(0.05, (now - self._last_tick_utc).total_seconds()))
         else:
             dt = max(0.001, min(0.05, now_perf - self._last_tick_perf))
+        refresh = self._frame_refresh_s
+        if from_timer and refresh > 0.0:
+            # 画面按整数个刷新周期呈现，动画也按同样步长推进，滤掉定时器的毫秒级抖动
+            beats = round(dt / refresh)
+            if beats >= 1 and abs(dt - beats * refresh) < refresh * 0.3:
+                dt = beats * refresh
         self._last_tick_utc = now
         self._last_tick_utc_recorded = now
         self._last_tick_perf = now_perf
