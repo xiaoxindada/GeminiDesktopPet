@@ -8,16 +8,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
-from typing import Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from PySide6.QtCore import QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QTransform
 
 from models.pet_settings import DockSide, PetStyleMode
 from models.pet_state import PetState
 from services.action_clip import ActionClip, analyze_pixmap_metrics
 from services.pet_physics import StageParticle, TransformSnapshot, clamp
-from services.sprite_manager import WalkRigAssets, draw_pixmap_smooth
+from services.sprite_manager import WalkRigAssets, draw_pixmap_smooth, resolve_smooth_source
+from services.walk_gait import (
+    CHIBI_ANKLE_L,
+    CHIBI_ANKLE_R,
+    CHIBI_ART_SIZE,
+    CHIBI_HIP_L,
+    CHIBI_HIP_R,
+    STD_ANKLE,
+    STD_ART_SIZE,
+    STD_HIP,
+    STD_KNEE,
+    wave_offset,
+)
 
 
 CROSSFADE_DURATION_SEC = 0.09
@@ -39,30 +51,148 @@ def _cached_ui_font(size: int, *, pixel: bool = False) -> QFont:
     return font
 
 
+# 骨架图层的贴图、目标与源矩形在缩放不变时逐帧相同，缓存后每帧只需更新关节变换
+_LAYER_CACHE_MAX = 96
+_layer_cache: dict[tuple, Any] = {}
+
+
+def _cached_layer(key: tuple, build: Callable[[], Any]) -> Any:
+    layer = _layer_cache.get(key)
+    if layer is None:
+        layer = build()
+        if len(_layer_cache) >= _LAYER_CACHE_MAX:
+            _layer_cache.clear()
+        _layer_cache[key] = layer
+    return layer
+
+
+def _device_ratio(painter: QPainter) -> float:
+    device = painter.device()
+    return float(device.devicePixelRatioF()) if device is not None else 1.0
+
+
 def draw_pixmap_uniform(painter: QPainter, pixmap: Optional[QPixmap], target: QRectF) -> None:
     """按原始宽高比将 QPixmap 等比缩放并居中绘制，并自动裁去大面积空透明边以降低 CPU 旋转混合开销。"""
     if pixmap is None or pixmap.isNull() or target.width() <= 0 or target.height() <= 0:
         return
-    pw = float(pixmap.width())
-    ph = float(pixmap.height())
-    if pw <= 0 or ph <= 0:
-        return
-    ratio = min(target.width() / pw, target.height() / ph)
-    dw = pw * ratio
-    dh = ph * ratio
-    dx = target.x() + (target.width() - dw) * 0.5
-    dy = target.y() + (target.height() - dh) * 0.5
-    src = analyze_pixmap_metrics(pixmap).content_rect
-    if src.width() < pixmap.width() or src.height() < pixmap.height():
+
+    def build() -> tuple[QRectF, QPixmap, QRectF]:
+        pw, ph = float(pixmap.width()), float(pixmap.height())
+        ratio = min(target.width() / pw, target.height() / ph)
+        dx = target.x() + (target.width() - pw * ratio) * 0.5
+        dy = target.y() + (target.height() - ph * ratio) * 0.5
+        content = analyze_pixmap_metrics(pixmap).content_rect
         sub_target = QRectF(
-            dx + src.x() * ratio,
-            dy + src.y() * ratio,
-            src.width() * ratio,
-            src.height() * ratio,
+            dx + content.x() * ratio,
+            dy + content.y() * ratio,
+            content.width() * ratio,
+            content.height() * ratio,
         )
-        draw_pixmap_smooth(painter, pixmap, sub_target, src)
+        image, source = resolve_smooth_source(painter, pixmap, sub_target, content) or (
+            pixmap,
+            QRectF(content),
+        )
+        return (sub_target, image, source)
+
+    key = (pixmap.cacheKey(), _device_ratio(painter), *target.getRect())
+    painter.drawPixmap(*_cached_layer(key, build))
+
+
+def draw_pixmap_bent(
+    painter: QPainter,
+    pixmap: Optional[QPixmap],
+    art_size: tuple[float, float],
+    unit: float,
+    root: float,
+    offset_at: Callable[[float], float],
+    *,
+    horizontal: bool = False,
+) -> None:
+    """绘制可弯曲图层：root 之前保持刚性，之后切成若干条带逐段剪切，拼成连续弯曲的曲线。
+
+    root 为贴图像素坐标；offset_at(t) 给出 t∈[0,1]（根部→末端）处的横向偏移，
+    horizontal=True 时沿 x 轴延伸、纵向偏移（用于横向尾巴）。
+    """
+    if pixmap is None or pixmap.isNull():
         return
-    draw_pixmap_smooth(painter, pixmap, QRectF(dx, dy, dw, dh))
+
+    def build() -> tuple:
+        # 贴图可能不是标准尺寸，先折算到部件坐标系，再只处理非透明区域
+        kx = art_size[0] / pixmap.width()
+        ky = art_size[1] / pixmap.height()
+        content = analyze_pixmap_metrics(pixmap).content_rect
+        target = QRectF(
+            content.x() * kx * unit, content.y() * ky * unit,
+            content.width() * kx * unit, content.height() * ky * unit,
+        )
+        image, src = resolve_smooth_source(painter, pixmap, target, content) or (pixmap, QRectF(content))
+        begin, end = (target.left(), target.right()) if horizontal else (target.top(), target.bottom())
+        bend_from = clamp(root * unit, begin, end)
+        length = end - bend_from
+        count = int(clamp(math.ceil(length / 20.0), 3, 7))
+        sx, sy = src.width() / target.width(), src.height() / target.height()
+
+        def band(a: float, b: float) -> tuple[QRectF, QRectF]:
+            rect = (
+                QRectF(a, target.top(), b - a, target.height())
+                if horizontal
+                else QRectF(target.left(), a, target.width(), b - a)
+            )
+            return rect, QRectF(
+                src.x() + (rect.x() - target.x()) * sx, src.y() + (rect.y() - target.y()) * sy,
+                rect.width() * sx, rect.height() * sy,
+            )
+
+        # 相邻条带重叠约 1 像素，避免旋转后接缝处透出底色
+        overlap = 1.2
+        rigid = band(begin, min(end, bend_from + overlap)) if bend_from > begin else None
+        edges = [bend_from + length * i / count for i in range(count + 1)]
+        bands = [
+            (a, b - a, *band(a, min(end, b + overlap))) for a, b in zip(edges, edges[1:])
+        ] if length >= 1.0 else []
+        return (image, target, src, rigid, bands, count)
+
+    key = (pixmap.cacheKey(), _device_ratio(painter), art_size, unit, root, horizontal)
+    image, target, src, rigid, bands, count = _cached_layer(key, build)
+    offsets = [offset_at(i / count) for i in range(count + 1)]
+    if not bands or max(map(abs, offsets)) < 0.05:
+        painter.drawPixmap(target, image, src)
+        return
+
+    base = painter.worldTransform()
+    if rigid is not None:
+        painter.drawPixmap(rigid[0], image, rigid[1])
+    for i, (start, span, band_target, band_src) in enumerate(bands):
+        slope = (offsets[i + 1] - offsets[i]) / span
+        shift = offsets[i] - slope * start
+        shear = (
+            QTransform(1.0, slope, 0.0, 1.0, 0.0, shift)
+            if horizontal
+            else QTransform(1.0, 0.0, slope, 1.0, shift, 0.0)
+        )
+        painter.setWorldTransform(shear * base)
+        painter.drawPixmap(band_target, image, band_src)
+    painter.setWorldTransform(base)
+
+
+def _rotate_about(
+    painter: QPainter,
+    pivot: tuple[float, float],
+    unit: float,
+    angle: float,
+    dx: float = 0.0,
+    dy: float = 0.0,
+) -> None:
+    """以贴图坐标 pivot 为关节旋转，并附加像素位移。"""
+    px, py = pivot[0] * unit, pivot[1] * unit
+    painter.translate(px + dx, py + dy)
+    painter.rotate(angle)
+    painter.translate(-px, -py)
+
+
+def _wave_from(k: dict[str, float], part: str) -> Callable[[float], float]:
+    base, amp, phase = k[f"{part}_base"], k[f"{part}_wave"], k[f"{part}_phase"]
+    return lambda t: wave_offset(t, base, amp, phase)
 
 
 def compute_local_sprite_rect(
@@ -349,6 +479,9 @@ class PetStageRenderer:
         painter.scale(effective_sx, tf.scale_y)
         painter.translate(-pivot_x, -pivot_y)
 
+        if slot.use_std_rig or slot.use_chibi_rig:
+            # 部件轮廓自带半透明边缘，关闭几何抗锯齿可走 Qt 快速变换路径，显著降低多图层绘制开销
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         if slot.use_std_rig:
             cls._paint_std_walk_rig(painter, sprite_rect, walk_rig, slot.std_kinematics)
         elif slot.use_chibi_rig:
@@ -372,43 +505,63 @@ class PetStageRenderer:
         rig: WalkRigAssets,
         k: dict[str, float],
     ) -> None:
-        rw, rh = rect.width(), rect.height()
-        rx, ry = rect.x(), rect.y()
-        local_rect = QRectF(0.0, 0.0, rw, rh)
+        art = CHIBI_ART_SIZE
+        unit = rect.height() / art[1]
+        local_rect = QRectF(0.0, 0.0, rect.width(), rect.height())
+        painter.save()
+        painter.translate(rect.x(), rect.y())
 
-        def draw_part(
-            pm: Optional[QPixmap],
-            px: float,
-            py: float,
-            angle: float,
-            ty: float = 0.0,
-            tx: float = 0.0,
+        def draw_leg(
+            side: str,
+            leg: Optional[QPixmap],
+            foot: Optional[QPixmap],
+            hip: tuple[float, float],
+            ankle: tuple[float, float],
         ) -> None:
-            if pm is None:
-                return
             painter.save()
-            painter.translate(rx + px * rw + tx, ry + py * rh + ty)
-            painter.rotate(angle)
-            painter.translate(-px * rw, -py * rh)
-            draw_pixmap_uniform(painter, pm, local_rect)
+            painter.translate(k[f"ankle_{side}_x"] * unit, k[f"ankle_{side}_y"] * unit)
+            painter.rotate(k[f"foot_{side}_rot"])
+            painter.translate(-ankle[0] * unit, -ankle[1] * unit)
+            draw_pixmap_uniform(painter, foot, local_rect)
+            painter.restore()
+            # 沿腿轴向轻微伸缩，使单段短腿也能准确够到脚踝
+            axis = math.degrees(math.atan2(hip[0] - ankle[0], ankle[1] - hip[1]))
+            painter.save()
+            painter.translate(hip[0] * unit + k["body_tx"], hip[1] * unit + k["body_ty"])
+            painter.rotate(k[f"leg_{side}_rot"] + axis)
+            painter.scale(1.0, k[f"leg_{side}_len"])
+            painter.rotate(-axis)
+            painter.translate(-hip[0] * unit, -hip[1] * unit)
+            draw_pixmap_uniform(painter, leg, local_rect)
             painter.restore()
 
-        arm_ty = k.get("arm_ty", 0.0)
-        if rig.chibi_tail is not None:
+        def enter_torso() -> None:
             painter.save()
-            painter.translate(rx + 0.48 * rw, ry + 0.56 * rh + k["body_ty"])
-            painter.rotate(k["body_rot"])
-            painter.translate(-0.48 * rw, -0.56 * rh)
-            painter.translate(0.648 * rw, 0.750 * rh)
-            painter.rotate(k.get("tail_rot", 0.0))
-            painter.translate(-0.648 * rw, -0.750 * rh)
-            draw_pixmap_uniform(painter, rig.chibi_tail, local_rect)
+            _rotate_about(painter, (266.0, 358.0), unit, k["body_rot"], k["body_tx"], k["body_ty"])
+
+        def draw_arm(arm: Optional[QPixmap], shoulder: tuple[float, float], angle: float) -> None:
+            painter.save()
+            _rotate_about(painter, shoulder, unit, angle)
+            draw_pixmap_uniform(painter, arm, local_rect)
             painter.restore()
-        draw_part(rig.chibi_arm_l, 0.3250, 0.5083, k["arm_l_rot"], arm_ty)
-        draw_part(rig.chibi_leg_r, 0.5172, 0.7233, k["leg_r_rot"], k["leg_r_ty"], k.get("leg_r_tx", 0.0))
-        draw_part(rig.chibi_leg_l, 0.3538, 0.7233, k["leg_l_rot"], k["leg_l_ty"], k.get("leg_l_tx", 0.0))
-        draw_part(rig.chibi_body, 0.48, 0.56, k["body_rot"], k["body_ty"])
-        draw_part(rig.chibi_arm_r, 0.5643, 0.5483, k["arm_r_rot"], arm_ty)
+
+        enter_torso()
+        painter.save()
+        _rotate_about(painter, (360.0, 480.0), unit, k["tail_rot"])
+        draw_pixmap_bent(painter, rig.chibi_tail, art, unit, 365.0, _wave_from(k, "tail"), horizontal=True)
+        painter.restore()
+        draw_arm(rig.chibi_arm_l, (180.4, 325.3), k["arm_l_rot"])
+        painter.restore()
+
+        draw_leg("r", rig.chibi_leg_r, rig.chibi_foot_r, CHIBI_HIP_R, CHIBI_ANKLE_R)
+        draw_leg("l", rig.chibi_leg_l, rig.chibi_foot_l, CHIBI_HIP_L, CHIBI_ANKLE_L)
+
+        enter_torso()
+        draw_pixmap_bent(painter, rig.chibi_hair, art, unit, 215.0, _wave_from(k, "hair"))
+        draw_pixmap_bent(painter, rig.chibi_body, art, unit, 430.0, _wave_from(k, "hem"))
+        draw_arm(rig.chibi_arm_r, (313.2, 350.9), k["arm_r_rot"])
+        painter.restore()
+        painter.restore()
 
     @staticmethod
     def _paint_std_walk_rig(
@@ -417,73 +570,64 @@ class PetStageRenderer:
         rig: WalkRigAssets,
         k: dict[str, float],
     ) -> None:
-        rw, rh = rect.width(), rect.height()
-        rx, ry = rect.x(), rect.y()
-        local_rect = QRectF(0.0, 0.0, rw, rh)
-        hip_tx = k.get("hip_tx", 0.0)
-        hip_ty = k.get("hip_ty", 0.0)
+        art = STD_ART_SIZE
+        unit = rect.height() / art[1]
+        local_rect = QRectF(0.0, 0.0, rect.width(), rect.height())
+        painter.save()
+        painter.translate(rect.x(), rect.y())
 
         def draw_leg(
             thigh: Optional[QPixmap],
             shin: Optional[QPixmap],
-            hip_deg: float,
-            knee_deg: float,
+            foot: Optional[QPixmap],
+            side: str,
         ) -> None:
+            """按髋 → 膝 → 踝逐级嵌套旋转，由远端向近端叠放，关节接缝被上级部件遮住。"""
             painter.save()
-            painter.translate(rx + 0.3086 * rw + hip_tx, ry + 0.5578 * rh + hip_ty)
-            painter.rotate(hip_deg)
-            painter.translate(-0.3086 * rw, -0.5578 * rh)
-            draw_pixmap_uniform(painter, thigh, local_rect)
-
+            _rotate_about(painter, STD_HIP, unit, k[f"{side}_hip"], k["hip_tx"], k["hip_ty"])
             painter.save()
-            painter.translate(0.3472 * rw, 0.7022 * rh)
-            painter.rotate(knee_deg)
-            painter.translate(-0.3472 * rw, -0.7022 * rh)
+            _rotate_about(painter, STD_KNEE, unit, k[f"{side}_knee"])
+            painter.save()
+            _rotate_about(painter, STD_ANKLE, unit, k[f"{side}_ankle"])
+            draw_pixmap_uniform(painter, foot, local_rect)
+            painter.restore()
             draw_pixmap_uniform(painter, shin, local_rect)
             painter.restore()
+            draw_pixmap_uniform(painter, thigh, local_rect)
             painter.restore()
 
-        # 后侧手臂绘制在最底层，挂接在躯干变换内保证肩部随前倾/起伏不脱节
-        if rig.std_back_arm is not None:
+        def enter_torso() -> None:
+            # 躯干绕腰部转动，前倾与刹车后仰时骨盆不脱节
             painter.save()
-            painter.translate(rx + 0.5 * rw + hip_tx, ry + 0.46 * rh + k["body_ty"])
-            painter.rotate(k["body_rot"])
-            painter.translate(-0.5 * rw, -0.46 * rh)
-            painter.translate(0.295 * rw, 0.242 * rh)
-            painter.rotate(k.get("back_arm_rot", 0.0))
-            painter.translate(-0.347 * rw, -0.242 * rh)
-            draw_pixmap_uniform(painter, rig.std_back_arm, local_rect)
+            _rotate_about(painter, (118.0, 500.0), unit, k["body_rot"], k["hip_tx"], k["body_ty"])
+
+        def draw_arm(arm: Optional[QPixmap], side: str, shoulder_dx: float) -> None:
+            flow = k[f"{side}_arm_flow"]
+            painter.save()
+            painter.translate(shoulder_dx * unit, 0.0)
+            _rotate_about(painter, (117.0, 236.0), unit, k[f"{side}_arm_rot"])
+            draw_pixmap_bent(painter, arm, art, unit, 300.0, lambda t: flow * t**1.6)
             painter.restore()
 
-        draw_leg(
-            rig.std_back_thigh or rig.std_front_thigh,
-            rig.std_back_shin or rig.std_front_shin,
-            k["back_hip"],
-            k["back_knee"],
-        )
-        draw_leg(rig.std_front_thigh, rig.std_front_shin, k["front_hip"], k["front_knee"])
-        if rig.std_body is not None:
-            painter.save()
-            painter.translate(rx + 0.5 * rw + hip_tx, ry + 0.46 * rh + k["body_ty"])
-            painter.rotate(k["body_rot"])
-            painter.translate(-0.5 * rw, -0.46 * rh)
-            # 尾巴绘于躯干/衣摆之后并继承躯干前倾起伏，根部稳藏在衣摆下无缝摇摆
-            if rig.std_tail is not None:
-                painter.save()
-                painter.translate(0.525 * rw, 0.538 * rh)
-                painter.rotate(k.get("tail_rot", 0.0))
-                painter.translate(-0.525 * rw, -0.538 * rh)
-                draw_pixmap_uniform(painter, rig.std_tail, local_rect)
-                painter.restore()
-            draw_pixmap_uniform(painter, rig.std_body, local_rect)
-            if rig.std_front_arm is not None:
-                painter.save()
-                painter.translate(0.347 * rw, 0.242 * rh)
-                painter.rotate(k.get("front_arm_rot", 0.0))
-                painter.translate(-0.347 * rw, -0.242 * rh)
-                draw_pixmap_uniform(painter, rig.std_front_arm, local_rect)
-                painter.restore()
-            painter.restore()
+        # 后侧手臂绘制在最底层，肩点略靠后以体现纵深
+        enter_torso()
+        draw_arm(rig.std_back_arm, "back", -17.0)
+        painter.restore()
+
+        draw_leg(rig.std_back_thigh, rig.std_back_shin, rig.std_back_foot, "back")
+        draw_leg(rig.std_front_thigh, rig.std_front_shin, rig.std_front_foot, "front")
+
+        enter_torso()
+        # 尾巴与后发绘于躯干之后，根部藏在衣摆与背部下方
+        painter.save()
+        _rotate_about(painter, (177.0, 526.0), unit, k["tail_rot"])
+        draw_pixmap_bent(painter, rig.std_tail, art, unit, 540.0, _wave_from(k, "tail"))
+        painter.restore()
+        draw_pixmap_bent(painter, rig.std_hair, art, unit, 150.0, _wave_from(k, "hair"))
+        draw_pixmap_bent(painter, rig.std_body, art, unit, 400.0, _wave_from(k, "hem"))
+        draw_arm(rig.std_front_arm, "front", 0.0)
+        painter.restore()
+        painter.restore()
 
     @classmethod
     def paint_dizzy_halo(

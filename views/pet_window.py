@@ -2500,10 +2500,6 @@ class PetWindow(QWidget):
         self._transform_damper.step_dock_slide(
             dt, active=self._settings.docked_side != DockSide.NONE
         )
-        walk_blend = self._transform_damper.step_walk_blend(
-            dt,
-            walking=self._is_walking and not self._mouse_down and not self._is_dragging,
-        )
         now_mono = time.monotonic()
         shake_idle_s = (
             now_mono - self._shake_last_active_mono
@@ -2840,7 +2836,6 @@ class PetWindow(QWidget):
                 move_window_scale=move_window_scale,
             )
             self._walk_dir = walk_res.direction
-            self._transform_damper.walk_blend = walk_res.gait_blend
             self._walk_pos_x = walk_res.x
             walk_ix = int(round(walk_res.x))
             if walk_ix != win_x:
@@ -2939,15 +2934,12 @@ class PetWindow(QWidget):
 
     def _update_sprite_transforms(self, dt: float = 0.0, *, snap: bool = False) -> None:
         """组装纯姿态状态输入并委托 PetMotionEngine 计算最终 2D 变换与步行骨架关节。"""
-        rig = self._active_walk_rig()
         is_animated_clip = (
             self._active_clip is not None
             and self._active_clip.is_animated
             and not self._use_chibi_walk_rig
             and not self._use_std_walk_rig
         )
-        walk_ctrl = self._motion_engine.walk
-        walk_active = walk_ctrl.is_active and self._is_walking
         motion_input = PoseMotionInput(
             anim_time=self._anim_time,
             dt=dt,
@@ -2971,11 +2963,6 @@ class PetWindow(QWidget):
             ),
             use_std_walk_rig=self._use_std_walk_rig,
             use_chibi_walk_rig=self._use_chibi_walk_rig,
-            std_rig_complete=rig.standard_complete,
-            chibi_rig_complete=rig.chibi_complete,
-            walk_phase=walk_ctrl.stride_phase if walk_active else None,
-            walk_gait_blend=walk_ctrl.gait_blend if walk_active else None,
-            walk_speed_ratio=walk_ctrl.speed_ratio if walk_active else None,
             throw_vy=self._fall_velocity_y,
             is_ground_sliding=self._is_ground_sliding,
             snap=snap,

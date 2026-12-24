@@ -27,6 +27,7 @@ from services.action_clip import (
     prime_pixmap_metrics,
     probe_animated_webp,
 )
+from services.walk_gait import CHIBI_ART_SIZE, STD_ART_SIZE
 
 
 _SMOOTH_DOWNSCALE_CACHE_MAX = 192
@@ -113,19 +114,19 @@ def _get_smooth_downscaled_pixmap(
     return scaled_pm
 
 
-def draw_pixmap_smooth(
+def resolve_smooth_source(
     painter: QPainter,
     pixmap: Optional[QPixmap],
     target: QRectF,
     source: Optional[QRect] = None,
-) -> None:
-    """按设备物理像素尺寸高质量绘制贴图，大倍率缩小时自动使用面积平均滤波。"""
+) -> Optional[tuple[QPixmap, QRectF]]:
+    """返回适合绘制到 target 的 (贴图, 源矩形)，大倍率缩小时命中面积平均缩图缓存。"""
     if pixmap is None or pixmap.isNull() or target.width() <= 0 or target.height() <= 0:
-        return
+        return None
     full_rect = QRect(0, 0, pixmap.width(), pixmap.height())
     src = full_rect if source is None else source.intersected(full_rect)
     if src.isEmpty():
-        return
+        return None
 
     device = painter.device()
     dpr = max(1.0, float(device.devicePixelRatioF())) if device is not None else 1.0
@@ -134,10 +135,20 @@ def draw_pixmap_smooth(
 
     if src.width() > phys_w or src.height() > phys_h:
         scaled = _get_smooth_downscaled_pixmap(pixmap, src, phys_w, phys_h)
-        painter.drawPixmap(target, scaled, QRectF(0.0, 0.0, float(scaled.width()), float(scaled.height())))
-        return
+        return (scaled, QRectF(0.0, 0.0, float(scaled.width()), float(scaled.height())))
+    return (pixmap, QRectF(src))
 
-    painter.drawPixmap(target, pixmap, QRectF(src))
+
+def draw_pixmap_smooth(
+    painter: QPainter,
+    pixmap: Optional[QPixmap],
+    target: QRectF,
+    source: Optional[QRect] = None,
+) -> None:
+    """按设备物理像素尺寸高质量绘制贴图，大倍率缩小时自动使用面积平均滤波。"""
+    resolved = resolve_smooth_source(painter, pixmap, target, source)
+    if resolved is not None:
+        painter.drawPixmap(target, resolved[0], resolved[1])
 
 
 @dataclass(frozen=True)
@@ -148,6 +159,9 @@ class WalkRigAssets:
     chibi_leg_l: Optional[QPixmap] = None
     chibi_leg_r: Optional[QPixmap] = None
     chibi_tail: Optional[QPixmap] = None
+    chibi_hair: Optional[QPixmap] = None
+    chibi_foot_l: Optional[QPixmap] = None
+    chibi_foot_r: Optional[QPixmap] = None
     std_body: Optional[QPixmap] = None
     std_front_thigh: Optional[QPixmap] = None
     std_front_shin: Optional[QPixmap] = None
@@ -156,20 +170,49 @@ class WalkRigAssets:
     std_front_arm: Optional[QPixmap] = None
     std_back_arm: Optional[QPixmap] = None
     std_tail: Optional[QPixmap] = None
+    std_hair: Optional[QPixmap] = None
+    std_front_foot: Optional[QPixmap] = None
+    std_back_foot: Optional[QPixmap] = None
 
     @property
     def chibi_complete(self) -> bool:
-        return all(
-            getattr(self, name) is not None
-            for name in ("chibi_body", "chibi_arm_l", "chibi_arm_r", "chibi_leg_l", "chibi_leg_r")
-        )
+        return self._has_all_parts(PetStyleMode.CHIBI)
 
     @property
     def standard_complete(self) -> bool:
-        return all(
-            getattr(self, name) is not None
-            for name in ("std_body", "std_front_thigh", "std_front_shin")
-        )
+        return self._has_all_parts(PetStyleMode.STANDARD)
+
+    def _has_all_parts(self, style_mode: PetStyleMode) -> bool:
+        return all(getattr(self, field) is not None for field in _WALK_RIG_FILES[style_mode])
+
+
+# WalkRigAssets 字段 -> Assets/WalkRig 下的部件文件；鞋与后发独立成层，供踝关节与柔性摆动使用
+_WALK_RIG_FILES: dict[PetStyleMode, dict[str, str]] = {
+    PetStyleMode.STANDARD: {
+        "std_body": "std_body.png",
+        "std_hair": "std_hair.png",
+        "std_front_thigh": "std_thigh.png",
+        "std_front_shin": "std_shin.png",
+        "std_front_foot": "std_foot.png",
+        "std_back_thigh": "std_thigh_back.png",
+        "std_back_shin": "std_shin_back.png",
+        "std_back_foot": "std_foot_back.png",
+        "std_front_arm": "std_arm.png",
+        "std_back_arm": "std_arm_back.png",
+        "std_tail": "std_tail.png",
+    },
+    PetStyleMode.CHIBI: {
+        "chibi_body": "chibi_body.png",
+        "chibi_hair": "chibi_hair.png",
+        "chibi_arm_l": "chibi_arm_l.png",
+        "chibi_arm_r": "chibi_arm_r.png",
+        "chibi_leg_l": "chibi_leg_l.png",
+        "chibi_leg_r": "chibi_leg_r.png",
+        "chibi_foot_l": "chibi_foot_l.png",
+        "chibi_foot_r": "chibi_foot_r.png",
+        "chibi_tail": "chibi_tail.png",
+    },
+}
 
 
 _SEMANTIC_FALLBACK_GROUPS: tuple[tuple[PetState, ...], ...] = (
@@ -320,41 +363,15 @@ class SpriteManager:
                     tasks.append((PetStyleMode.CHIBI, k, path, meta.render_scale))
 
         # 优先在后台预缩当前画风的 WalkRig 部件，消除首次启动散步时的 15~25ms 首帧缩图尖峰
-        walkrig_tasks: list[tuple[str, int, int]] = []
-        if style_mode == PetStyleMode.STANDARD:
-            rig_rh = float(target_h)
-            rig_rw = rig_rh * (337.0 / 977.0)
-            rig_pw = max(1, int(round(rig_rw * eff_dpr)))
-            rig_ph = max(1, int(round(rig_rh * eff_dpr)))
-            for fname in (
-                "std_body.png",
-                "std_thigh.png",
-                "std_shin.png",
-                "std_thigh_back.png",
-                "std_shin_back.png",
-                "std_arm.png",
-                "std_arm_back.png",
-                "std_tail.png",
-            ):
-                p = os.path.join(self._walkrig_dir, fname)
-                if os.path.isfile(p):
-                    walkrig_tasks.append((p, rig_pw, rig_ph))
-        else:
-            rig_rh = float(target_h)
-            rig_rw = rig_rh * (555.0 / 640.0)
-            rig_pw = max(1, int(round(rig_rw * eff_dpr)))
-            rig_ph = max(1, int(round(rig_rh * eff_dpr)))
-            for fname in (
-                "chibi_body.png",
-                "chibi_arm_l.png",
-                "chibi_arm_r.png",
-                "chibi_leg_l.png",
-                "chibi_leg_r.png",
-                "chibi_tail.png",
-            ):
-                p = os.path.join(self._walkrig_dir, fname)
-                if os.path.isfile(p):
-                    walkrig_tasks.append((p, rig_pw, rig_ph))
+        art_w, art_h = STD_ART_SIZE if style_mode == PetStyleMode.STANDARD else CHIBI_ART_SIZE
+        rig_rh = float(target_h)
+        rig_pw = max(1, int(round(rig_rh * (art_w / art_h) * eff_dpr)))
+        rig_ph = max(1, int(round(rig_rh * eff_dpr)))
+        walkrig_tasks = [
+            (path, rig_pw, rig_ph)
+            for path in self._walk_rig_paths(style_mode).values()
+            if os.path.isfile(path)
+        ]
 
         cache_max_h = max(900, int(round(float(target_h) * eff_dpr * 1.6)))
 
@@ -531,20 +548,11 @@ class SpriteManager:
                 self._standard_cache[std_key] = pix
 
         self.walk_rig = WalkRigAssets(
-            chibi_body=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_body.png")),
-            chibi_arm_l=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_arm_l.png")),
-            chibi_arm_r=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_arm_r.png")),
-            chibi_leg_l=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_leg_l.png")),
-            chibi_leg_r=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_leg_r.png")),
-            chibi_tail=self._load_pixmap(os.path.join(self._walkrig_dir, "chibi_tail.png")),
-            std_body=self._load_pixmap(os.path.join(self._walkrig_dir, "std_body.png")),
-            std_front_thigh=self._load_pixmap(os.path.join(self._walkrig_dir, "std_thigh.png")),
-            std_front_shin=self._load_pixmap(os.path.join(self._walkrig_dir, "std_shin.png")),
-            std_back_thigh=self._load_pixmap(os.path.join(self._walkrig_dir, "std_thigh_back.png")),
-            std_back_shin=self._load_pixmap(os.path.join(self._walkrig_dir, "std_shin_back.png")),
-            std_front_arm=self._load_pixmap(os.path.join(self._walkrig_dir, "std_arm.png")),
-            std_back_arm=self._load_pixmap(os.path.join(self._walkrig_dir, "std_arm_back.png")),
-            std_tail=self._load_pixmap(os.path.join(self._walkrig_dir, "std_tail.png")),
+            **{
+                field: self._load_pixmap(path)
+                for style in _WALK_RIG_FILES
+                for field, path in self._walk_rig_paths(style).items()
+            }
         )
         self._ensure_base_poses()
 
@@ -675,26 +683,44 @@ class SpriteManager:
     def _ensure_base_poses(self) -> None:
         rig = self.walk_rig
         if self._fallback is None and rig.chibi_complete:
-            chibi_parts = [rig.chibi_arm_l, rig.chibi_leg_r, rig.chibi_leg_l, rig.chibi_body, rig.chibi_arm_r]
-            if rig.chibi_tail is not None:
-                chibi_parts.insert(0, rig.chibi_tail)
-            self._fallback = self._compose(tuple(chibi_parts))
+            self._fallback = self._compose(
+                (
+                    rig.chibi_tail,
+                    rig.chibi_arm_l,
+                    rig.chibi_foot_r,
+                    rig.chibi_leg_r,
+                    rig.chibi_foot_l,
+                    rig.chibi_leg_l,
+                    rig.chibi_hair,
+                    rig.chibi_body,
+                    rig.chibi_arm_r,
+                )
+            )
         if self._standard_fallback is None and rig.standard_complete:
-            std_parts = [
-                rig.std_back_thigh or rig.std_front_thigh,
-                rig.std_back_shin or rig.std_front_shin,
-                rig.std_front_thigh,
-                rig.std_front_shin,
-            ]
-            if rig.std_tail is not None:
-                std_parts.append(rig.std_tail)
-            std_parts.append(rig.std_body)
-            if rig.std_front_arm is not None:
-                std_parts.append(rig.std_front_arm)
-            self._standard_fallback = self._compose(tuple(std_parts))
+            self._standard_fallback = self._compose(
+                (
+                    rig.std_back_foot,
+                    rig.std_back_shin,
+                    rig.std_back_thigh,
+                    rig.std_front_foot,
+                    rig.std_front_shin,
+                    rig.std_front_thigh,
+                    rig.std_tail,
+                    rig.std_hair,
+                    rig.std_body,
+                    rig.std_front_arm,
+                )
+            )
         # 单风格资源包也保持原版形象，允许后续只提供一张基础图。
         self._fallback = self._fallback or self._standard_fallback
         self._standard_fallback = self._standard_fallback or self._fallback
+
+    def _walk_rig_paths(self, style_mode: PetStyleMode) -> dict[str, str]:
+        """返回某画风全部步行部件的文件路径。"""
+        return {
+            field: os.path.join(self._walkrig_dir, fname)
+            for field, fname in _WALK_RIG_FILES[style_mode].items()
+        }
 
     @staticmethod
     def _compose(parts: tuple[QPixmap, ...]) -> QPixmap:

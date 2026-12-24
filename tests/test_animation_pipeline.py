@@ -51,6 +51,7 @@ from services.stage_renderer import (
     compute_local_sprite_rect,
 )
 from services.system_monitor_service import SystemMonitorService
+from services.walk_gait import CHIBI_GAIT, STD_GAIT, steady_foot
 from views.pet_window import PetWindow
 
 
@@ -156,7 +157,7 @@ class TestPetPhysics(unittest.TestCase):
 
         engine.trigger_poke(0.12, -1.0)
         engine.set_subpixel_offset(0.35, -0.25)
-        engine.damper.step_walk_blend(0.5, walking=True)
+        engine.walk.start(1, x=400.0, min_x=0.0, max_x=800.0, scale=1.0, pace_factor=1.0)
         snap = engine.evaluate(
             PoseMotionInput(
                 anim_time=0.4,
@@ -177,7 +178,6 @@ class TestPetPhysics(unittest.TestCase):
                 anti_gravity_mode=False,
                 is_animated_clip=False,
                 use_chibi_walk_rig=True,
-                chibi_rig_complete=True,
             )
         )
         self.assertEqual(snap.facing_sign, -1.0)
@@ -375,7 +375,7 @@ class TestPetPhysics(unittest.TestCase):
         self.assertEqual(chosen, 1)
         self.assertEqual(ctrl.state, WalkLocomotionState.WALKING)
 
-        # 巡航加速后应达到协调的自然步行节奏（标准立绘约 90 px/s、约 1.07 周期/秒）且相位与速度正相关
+        # 巡航加速后应达到协调的自然步行节奏（标准立绘约 98 px/s、约 1.07 周期/秒）且相位与速度正相关
         x = 120.0
         phase_total = 0.0
         prev_phase = ctrl.stride_phase
@@ -439,12 +439,11 @@ class TestPetPhysics(unittest.TestCase):
             prev_ty = cur_ty
         self.assertLess(max_step_ty, 0.4)
 
-        # Q 版步态：前后半步均能对称打开并带柔和起伏、骨盆位移、对侧摆臂与猫尾摆动
-        k_c1 = compute_chibi_walk_kinematics(math.pi * 0.5, 1.0, 1.0, 1.0)
-        k_c2 = compute_chibi_walk_kinematics(math.pi * 1.5, 1.0, 1.0, 1.0)
-        self.assertGreater(k_c1["leg_l_rot"], 10.0)
-        self.assertGreater(k_c2["leg_r_rot"], 20.0)
-        self.assertLess(k_c2["leg_r_tx"], -7.0)
+        # Q 版步态：相位 0 为左脚着地，双腿前后分开、对侧摆臂并带猫尾摆动
+        k_c1 = compute_chibi_walk_kinematics(0.0, 1.0, 1.0, 1.0)
+        k_c2 = compute_chibi_walk_kinematics(math.pi, 1.0, 1.0, 1.0)
+        self.assertLess(k_c1["ankle_l_x"], k_c2["ankle_l_x"] - 40.0)
+        self.assertGreater(k_c1["ankle_r_x"], k_c2["ankle_r_x"] + 40.0)
         self.assertLess(k_c1["arm_l_rot"], -15.0)
         self.assertGreater(k_c1["arm_r_rot"], 15.0)
         chibi_tail_vals = [
@@ -452,6 +451,69 @@ class TestPetPhysics(unittest.TestCase):
             for i in range(16)
         ]
         self.assertGreater(max(chibi_tail_vals) - min(chibi_tail_vals), 16.0)
+
+    def test_planted_feet_never_slide_through_start_turn_and_stop(self) -> None:
+        """支撑脚在世界坐标中必须静止：覆盖起步、巡航、触边转身与收步，且帧间隔不均匀。"""
+        for is_standard in (True, False):
+            for scale in (0.7, 1.0, 1.6):
+                with self.subTest(is_standard=is_standard, scale=scale):
+                    ctrl = WalkLocomotionController()
+                    x = 560.0
+                    ctrl.start(1, x=x, min_x=0.0, max_x=800.0, scale=scale, pace_factor=1.0)
+                    previous: list[tuple[bool, float]] = []
+                    turned = stopped = False
+                    for frame in range(900):
+                        if turned and frame == 480:
+                            ctrl.request_stop()
+                        direction = ctrl.direction
+                        dt = (1.0 / 60.0) * (0.7 if frame % 3 else 1.6)
+                        res = ctrl.step(
+                            dt, x=x, min_x=0.0, max_x=800.0, scale=scale, is_standard=is_standard
+                        )
+                        x = res.x
+                        if res.finished_stop:
+                            stopped = True
+                            break
+                        turned = turned or res.direction == -1
+                        current = [
+                            (foot.swinging, x + foot.offset * scale * res.direction)
+                            for foot in (ctrl.feet.front, ctrl.feet.back)
+                        ]
+                        # 换向瞬间骨架整体镜像，不参与比较
+                        if previous and res.direction == direction:
+                            for (was_swinging, old_x), (swinging, new_x) in zip(previous, current):
+                                if not was_swinging and not swinging:
+                                    self.assertAlmostEqual(old_x, new_x, delta=0.02)
+                        previous = current
+                    self.assertTrue(turned)
+                    self.assertTrue(stopped)
+
+        # 转身与收步不得出现可见停顿
+        for is_standard in (True, False):
+            for start_x in (690.0, 703.0, 716.0):
+                ctrl = WalkLocomotionController()
+                x = start_x
+                ctrl.start(1, x=x, min_x=0.0, max_x=800.0, scale=1.0, pace_factor=1.0)
+                slow = {"turn": 0, "stop": 0}
+                for frame in range(400):
+                    if frame == 200:
+                        ctrl.request_stop()
+                    res = ctrl.step(
+                        1.0 / 60.0, x=x, min_x=0.0, max_x=800.0, scale=1.0, is_standard=is_standard
+                    )
+                    if frame > 20 and abs(res.x - x) * 60.0 < 25.0:
+                        slow["turn" if frame < 200 else "stop"] += 1
+                    x = res.x
+                    if res.finished_stop:
+                        break
+                self.assertLess(slow["turn"] / 60.0, 0.22)
+                self.assertLess(slow["stop"] / 60.0, 0.50)
+
+        # 匀速闭式解与锁脚规划一致：支撑期内脚的后退速度等于身体前进速度
+        for profile in (STD_GAIT, CHIBI_GAIT):
+            early = steady_foot(0.10, profile).offset
+            late = steady_foot(0.50, profile).offset
+            self.assertAlmostEqual(early - late, profile.stride_px * 0.40, places=6)
 
 
 class TestActionClipAndStagePipeline(unittest.TestCase):

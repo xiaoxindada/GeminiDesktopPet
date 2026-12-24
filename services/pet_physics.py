@@ -15,6 +15,13 @@ from typing import Optional
 
 from models.pet_settings import DockSide
 from models.pet_state import PetState
+from services.walk_gait import (
+    CHIBI_GAIT,
+    STD_GAIT,
+    FootPlanner,
+    compute_chibi_walk_kinematics,
+    compute_std_walk_kinematics,
+)
 
 
 # 过阻尼弹簧参数：ζ = c / (2 * sqrt(k)) ≈ 1.06，无过冲回弹
@@ -614,12 +621,11 @@ class TransformSnapshot:
 
 
 class TransformDamper:
-    """平滑阻尼状态容器：消除状态切换时的角度/位移/缩放跳变，并驱动步行与贴边缓动。"""
+    """平滑阻尼状态容器：消除状态切换时的角度/位移/缩放跳变，并驱动贴边缓动。"""
 
     def __init__(self) -> None:
         self.current = TransformSnapshot()
         self.initialized = False
-        self.walk_blend = 0.0
         self.dock_progress = 1.0
         self._dock_elapsed = DOCK_SLIDE_DURATION_SEC
 
@@ -639,13 +645,6 @@ class TransformDamper:
         else:
             self.dock_progress = 1.0
         return self.dock_progress
-
-    def step_walk_blend(self, dt: float, *, walking: bool, ramp_speed: float = 4.0) -> float:
-        target = 1.0 if walking else 0.0
-        self.walk_blend = damp_exp(self.walk_blend, target, ramp_speed, dt)
-        if abs(self.walk_blend - target) < 0.005:
-            self.walk_blend = target
-        return self.walk_blend
 
     def step(
         self,
@@ -689,21 +688,21 @@ class TransformDamper:
 
 # ==================== Walk Locomotion & Grounded Gait Kinematics ====================
 
-# 行走速度与速度-步频锁定参数（在 1.0x 缩放下的基准值）
-# 标准立绘：90 px/s ÷ 84 px/周期 ≈ 1.07 周期/秒（2.14 步/秒，ω ≈ 6.73 rad/s），贴近自然从容的日常步行节奏
-STD_WALK_CRUISE_SPEED = 90.0
-STD_WALK_STRIDE_CYCLE_PX = 84.0
-STD_WALK_FALLBACK_OMEGA = 6.75
-
-# Q 版：84 px/s ÷ 64 px/周期 ≈ 1.31 周期/秒（2.62 步/秒，ω ≈ 8.25 rad/s），契合短腿比例且自然不急促
-CHIBI_WALK_CRUISE_SPEED = 84.0
-CHIBI_WALK_STRIDE_CYCLE_PX = 64.0
-CHIBI_WALK_FALLBACK_OMEGA = 8.25
-
-WALK_ACCEL_PX_S2 = 280.0
-WALK_DECEL_PX_S2 = 340.0
-WALK_TURN_PAUSE_SEC = 0.12
-WALK_EDGE_LOOKAHEAD_PX = 20.0
+# 行走加减速与转身参数（1.0x 缩放基准值；巡航速度与步幅见 walk_gait.GaitProfile）
+WALK_ACCEL_PX_S2 = 250.0
+WALK_DECEL_PX_S2 = 270.0
+WALK_TURN_DECEL_PX_S2 = 390.0
+WALK_START_SPEED = 12.0
+WALK_EDGE_LOOKAHEAD_PX = 14.0
+# 转身：减速到该速度即开始转体，剩余并脚动作与转体前半程重叠，中途不停顿
+WALK_TURN_FLIP_SPEED = 46.0
+WALK_TURN_FLIP_SEC = 0.26
+WALK_TURN_MIN_WIDTH = 0.10
+WALK_TURN_SETTLE_CADENCE = 2.4
+WALK_STOP_LIMIT_SEC = 1.6
+# 侧面步行骨架与正面待机立绘互换时，用一次短促侧转衔接，避免硬切
+WALK_POSE_SWAP_SEC = 0.12
+WALK_POSE_SWAP_WIDTH = 0.55
 
 
 class WalkLocomotionState(str, Enum):
@@ -723,33 +722,51 @@ class WalkStepResult:
     velocity_x: float
     direction: int
     stride_phase: float
-    gait_blend: float
-    speed_ratio: float
-    is_active: bool
     finished_stop: bool
 
 
 class WalkLocomotionController:
     """速度-步态耦合行走状态机。
 
-    通过加减速曲线、边界预判转身与按真实位移积分的步态相位，彻底消除
-    腿部慢动作、起步滑步、撞边瞬移翻转以及停步瞬间硬切回待机的问题。
+    窗口位移是唯一的真实来源：每帧把实际前进量交给 FootPlanner 锁定支撑脚，
+    因此起步、变速、触边转身与收步全程脚底都钉在桌面上。
     """
 
     def __init__(self) -> None:
         self.state = WalkLocomotionState.IDLE
         self.direction = 1
         self.velocity_x = 0.0
-        self.stride_phase = 0.0
         self.gait_blend = 0.0
         self.speed_ratio = 0.0
+        self.accel_ratio = 0.0
         self.pace_factor = 1.0
-        self._turn_wait_sec = 0.0
+        self.feet = FootPlanner()
         self._pending_turn_dir = 1
+        self._settle_elapsed = 0.0
+        self._settle_decel: Optional[float] = None
+        self._flip_elapsed: Optional[float] = None
+        self._exit_elapsed: Optional[float] = None
+        self.finished_gracefully = False
 
     @property
     def is_active(self) -> bool:
         return self.state != WalkLocomotionState.IDLE
+
+    @property
+    def stride_phase(self) -> float:
+        """步态相位（弧度），0 为前侧脚着地。"""
+        return self.feet.phase * 2.0 * math.pi
+
+    @property
+    def turn_width(self) -> float:
+        """水平投影宽度：1 为正侧面；转身中点最窄并在此刻切换朝向，收步末尾略收窄以衔接待机。"""
+        if self._exit_elapsed is not None:
+            progress = smoothstep(self._exit_elapsed / WALK_POSE_SWAP_SEC)
+            return 1.0 - (1.0 - WALK_POSE_SWAP_WIDTH) * progress
+        if self._flip_elapsed is None:
+            return 1.0
+        progress = clamp(self._flip_elapsed / WALK_TURN_FLIP_SEC, 0.0, 1.0)
+        return max(WALK_TURN_MIN_WIDTH, abs(math.cos(math.pi * progress)))
 
     def start(
         self,
@@ -761,7 +778,7 @@ class WalkLocomotionController:
         scale: float = 1.0,
         pace_factor: Optional[float] = None,
     ) -> int:
-        """进入行走态：靠近屏幕边缘时优先朝开阔方向迈步，并注入起步初速让首步立即响应。"""
+        """进入行走态：靠近屏幕边缘时优先朝开阔方向迈步；行走中改变方向则先转身。"""
         s = max(0.4, float(scale))
         edge_margin = 95.0 * s
         if direction in (-1, 1):
@@ -776,27 +793,29 @@ class WalkLocomotionController:
             else:
                 chosen_dir = 1 if random.randint(0, 1) == 0 else -1
 
-        was_idle = self.state == WalkLocomotionState.IDLE
-        self.direction = chosen_dir
-        self.state = WalkLocomotionState.WALKING
-        self._turn_wait_sec = 0.0
         self.pace_factor = (
             clamp(float(pace_factor), 0.85, 1.25)
             if pace_factor is not None
             else random.uniform(0.95, 1.06)
         )
-        if was_idle:
-            # 从预备跨步相位起跳并给柔和初速，起步自然衔接不突兀
-            self.stride_phase = 0.12 * 2.0 * math.pi
-            self.velocity_x = float(chosen_dir) * 20.0 * s
-            self.gait_blend = 0.28
-            self.speed_ratio = 0.22
-        return chosen_dir
+        if self.state == WalkLocomotionState.IDLE:
+            self.direction = chosen_dir
+            self.gait_blend = 0.0
+            self.finished_gracefully = False
+            self._begin_stride(s)
+        elif chosen_dir != self.direction:
+            self._begin_turn(chosen_dir)
+        else:
+            self.state = WalkLocomotionState.WALKING
+            self._exit_elapsed = None
+        return self.direction
 
     def request_stop(self) -> None:
-        """请求自然收步停下（用于自主漫步结束），减速并归正双腿后再切回待机。"""
+        """请求自然收步停下（用于自主漫步结束）：刹车并把后脚收拢后再切回待机。"""
         if self.state in (WalkLocomotionState.WALKING, WalkLocomotionState.TURNING):
             self.state = WalkLocomotionState.STOPPING
+            self._settle_elapsed = 0.0
+            self._settle_decel = None
 
     def cancel(self) -> None:
         """用户点击/拖拽/切换动作时立刻终止行走并清零速度。"""
@@ -804,7 +823,39 @@ class WalkLocomotionController:
         self.velocity_x = 0.0
         self.gait_blend = 0.0
         self.speed_ratio = 0.0
-        self._turn_wait_sec = 0.0
+        self.accel_ratio = 0.0
+        self.feet.plant_home()
+        self._flip_elapsed = None
+        self._exit_elapsed = None
+        self.finished_gracefully = False
+
+    def _begin_stride(self, scale: float) -> None:
+        self.state = WalkLocomotionState.WALKING
+        self.velocity_x = float(self.direction) * WALK_START_SPEED * scale
+        self.feet.begin(self.feet.profile)
+
+    def _begin_turn(self, new_direction: int) -> None:
+        self.state = WalkLocomotionState.TURNING
+        self._pending_turn_dir = new_direction
+        self._exit_elapsed = None
+        self._settle_elapsed = 0.0
+        self._settle_decel = None
+
+    def _brake(self, base_decel: float, scale: float, room: float, dt: float) -> float:
+        """收步刹车并返回实际减速度：让身体恰好停在已落地的前脚上方，避免停下后再把脚缩回。"""
+        if self._settle_decel is None:
+            decel = base_decel
+            ahead = self.feet.committed_ahead
+            if ahead is not None:
+                decel = clamp(self.velocity_x**2 / (2.0 * ahead * scale), base_decel * 0.55, base_decel * 1.7)
+            self._settle_decel = max(decel, self.velocity_x**2 / (2.0 * max(1.0, room)))
+        decel = self._settle_decel
+        drop = decel * dt
+        if abs(self.velocity_x) <= drop:
+            self.velocity_x = 0.0
+        else:
+            self.velocity_x -= math.copysign(drop, self.velocity_x)
+        return decel
 
     def step(
         self,
@@ -817,105 +868,89 @@ class WalkLocomotionController:
         is_standard: bool,
         move_window_scale: float = 1.0,
     ) -> WalkStepResult:
-        """推进一帧行走位移与速度锁定步态相位。"""
+        """推进一帧行走位移、锁脚步态与转身进度。"""
         step_dt = min(max(float(dt), 0.0), 0.05)
         s = max(0.4, float(scale))
         if self.state == WalkLocomotionState.IDLE:
-            self.velocity_x = 0.0
-            self.gait_blend = 0.0
-            self.speed_ratio = 0.0
-            return WalkStepResult(x, 0.0, self.direction, self.stride_phase, 0.0, 0.0, False, False)
+            self.cancel()
+            return WalkStepResult(x, 0.0, self.direction, self.stride_phase, False)
 
-        base_speed = (STD_WALK_CRUISE_SPEED if is_standard else CHIBI_WALK_CRUISE_SPEED) * s * self.pace_factor
-        stride_cycle_px = (STD_WALK_STRIDE_CYCLE_PX if is_standard else CHIBI_WALK_STRIDE_CYCLE_PX) * s
-        accel = WALK_ACCEL_PX_S2 * s
-        decel = WALK_DECEL_PX_S2 * s
-
-        next_x = float(x)
+        profile = STD_GAIT if is_standard else CHIBI_GAIT
+        self.feet.profile = profile
+        base_speed = profile.cruise_speed * s * self.pace_factor
+        turn_decel = WALK_TURN_DECEL_PX_S2 * s
+        start_x = next_x = float(x)
+        room = (max_x - next_x) if self.direction > 0 else (next_x - min_x)
+        start_vx = self.velocity_x
+        stop_decel: Optional[float] = None
+        settle_cadence: Optional[float] = None
         finished_stop = False
+
+        if self._flip_elapsed is not None:
+            self._flip_elapsed += step_dt
+            if self._flip_elapsed >= WALK_TURN_FLIP_SEC:
+                self._flip_elapsed = None
 
         if self.state == WalkLocomotionState.WALKING:
             target_vx = float(self.direction) * base_speed * clamp(move_window_scale, 0.0, 1.0)
-            dv = target_vx - self.velocity_x
-            max_dv = (accel if abs(target_vx) >= abs(self.velocity_x) else decel) * step_dt
-            if abs(dv) <= max_dv:
-                self.velocity_x = target_vx
-            else:
-                self.velocity_x += math.copysign(max_dv, dv)
+            speeding_up = abs(target_vx) >= abs(self.velocity_x)
+            max_dv = (WALK_ACCEL_PX_S2 if speeding_up else WALK_DECEL_PX_S2) * s * step_dt
+            self.velocity_x += clamp(target_vx - self.velocity_x, -max_dv, max_dv)
+            # 预判屏幕边界：提前刹车并脚，再转身折返
+            brake_dist = self.velocity_x**2 / (2.0 * turn_decel) + WALK_EDGE_LOOKAHEAD_PX * s
+            if room <= brake_dist:
+                self._begin_turn(-self.direction)
 
-            # 预判接近屏幕左右边界：提前柔和刹车进入转身拍，替代生硬的一帧镜像折返
-            brake_dist = (self.velocity_x * self.velocity_x) / max(1.0, 2.0 * decel) + WALK_EDGE_LOOKAHEAD_PX * s
-            if self.direction < 0 and (next_x - min_x) <= brake_dist:
-                self.state = WalkLocomotionState.TURNING
-                self._pending_turn_dir = 1
-                self._turn_wait_sec = WALK_TURN_PAUSE_SEC
-            elif self.direction > 0 and (max_x - next_x) <= brake_dist:
-                self.state = WalkLocomotionState.TURNING
-                self._pending_turn_dir = -1
-                self._turn_wait_sec = WALK_TURN_PAUSE_SEC
-
-        elif self.state == WalkLocomotionState.TURNING:
-            if abs(self.velocity_x) > 1.0:
-                brake = decel * 1.15 * step_dt
-                if abs(self.velocity_x) <= brake:
-                    self.velocity_x = 0.0
-                else:
-                    self.velocity_x -= math.copysign(brake, self.velocity_x)
-            else:
-                self.velocity_x = 0.0
-                self._turn_wait_sec -= step_dt
-                if self._turn_wait_sec <= 0.0:
-                    self.direction = self._pending_turn_dir
-                    self.state = WalkLocomotionState.WALKING
-                    # 转身后给轻微起跑冲量，衔接更干脆
-                    self.velocity_x = float(self.direction) * base_speed * 0.28
-
+        if self.state == WalkLocomotionState.TURNING:
+            stop_decel = self._brake(turn_decel, s, room, step_dt)
+            settle_cadence = WALK_TURN_SETTLE_CADENCE
+            self._settle_elapsed += step_dt
+            if self._flip_elapsed is None:
+                if abs(self.velocity_x) <= WALK_TURN_FLIP_SPEED * s:
+                    self._flip_elapsed = 0.0
+            elif self._flip_elapsed >= WALK_TURN_FLIP_SEC * 0.5:
+                # 投影最窄的一刻换向并迈出第一步，后半程与起步重叠，转身不停顿
+                self.direction = self._pending_turn_dir
+                self._begin_stride(s)
+                start_vx = self.velocity_x
+                stop_decel = None
         elif self.state == WalkLocomotionState.STOPPING:
-            brake = decel * step_dt
-            if abs(self.velocity_x) <= brake:
-                self.velocity_x = 0.0
-            else:
-                self.velocity_x -= math.copysign(brake, self.velocity_x)
+            stop_decel = self._brake(WALK_DECEL_PX_S2 * s, s, room, step_dt)
+            self._settle_elapsed += step_dt
 
-        next_x += self.velocity_x * step_dt
-        if next_x <= min_x:
-            next_x = min_x
-            if self.state == WalkLocomotionState.WALKING and self.direction < 0:
-                self.velocity_x = 0.0
-                self.state = WalkLocomotionState.TURNING
-                self._pending_turn_dir = 1
-                self._turn_wait_sec = WALK_TURN_PAUSE_SEC
-            elif self.velocity_x < 0.0:
-                self.velocity_x = 0.0
-        elif next_x >= max_x:
-            next_x = max_x
-            if self.state == WalkLocomotionState.WALKING and self.direction > 0:
-                self.velocity_x = 0.0
-                self.state = WalkLocomotionState.TURNING
-                self._pending_turn_dir = -1
-                self._turn_wait_sec = WALK_TURN_PAUSE_SEC
-            elif self.velocity_x > 0.0:
-                self.velocity_x = 0.0
+        next_x = clamp(next_x + self.velocity_x * step_dt, min_x, max_x)
+        if next_x in (min_x, max_x) and (next_x == max_x) == (self.velocity_x > 0.0):
+            self.velocity_x = 0.0
 
-        # 核心：步态相位直接按真实地面位移积分，速度变化时步频自动匹配，彻底杜绝滑步与腿慢感
+        # 步态按窗口真实位移推进（含边界截断），支撑脚与地面严格零相对滑动
+        facing = float(self.direction)
         speed_mag = abs(self.velocity_x)
-        if speed_mag > 0.5 and stride_cycle_px > 1.0:
-            self.stride_phase = (self.stride_phase + (speed_mag / stride_cycle_px) * (2.0 * math.pi) * step_dt) % (
-                2.0 * math.pi
-            )
+        self.feet.step(
+            step_dt,
+            (next_x - start_x) * facing / s,
+            speed_mag / s,
+            stop_distance=None if stop_decel is None else speed_mag**2 / (2.0 * stop_decel) / s,
+            settle_cadence=settle_cadence,
+        )
 
         self.speed_ratio = clamp(speed_mag / max(1.0, base_speed), 0.0, 1.25)
+        if step_dt > 0.0:
+            accel = (self.velocity_x - start_vx) * facing / (step_dt * WALK_ACCEL_PX_S2 * s)
+            self.accel_ratio = clamp(accel, -1.6, 1.6)
         if self.state == WalkLocomotionState.WALKING:
-            target_blend = clamp(0.35 + 0.65 * self.speed_ratio, 0.0, 1.0)
-            self.gait_blend = damp_exp(self.gait_blend, target_blend, 14.0, step_dt)
-        elif self.state == WalkLocomotionState.TURNING:
-            target_blend = clamp(self.speed_ratio * 0.85, 0.0, 1.0)
-            self.gait_blend = damp_exp(self.gait_blend, target_blend, 16.0, step_dt)
+            target_blend = clamp(0.40 + 0.60 * self.speed_ratio, 0.0, 1.0)
         else:
-            # 收步阶段把腿部幅度快速收敛回站姿，完成后再释放回 IDLE
-            self.gait_blend = damp_exp(self.gait_blend, 0.0, 15.0, step_dt)
-            if speed_mag < 4.0 and self.gait_blend < 0.04:
+            target_blend = 0.0 if self.feet.settled else max(0.35, self.speed_ratio * 0.9)
+        self.gait_blend = damp_exp(self.gait_blend, target_blend, 9.0, step_dt)
+
+        if self.state == WalkLocomotionState.STOPPING and self.velocity_x == 0.0:
+            if self._exit_elapsed is not None:
+                self._exit_elapsed += step_dt
+            elif self.feet.nearly_settled or self._settle_elapsed >= WALK_STOP_LIMIT_SEC:
+                self._exit_elapsed = 0.0
+            if self._exit_elapsed is not None and self._exit_elapsed >= WALK_POSE_SWAP_SEC:
                 self.cancel()
+                self.finished_gracefully = True
                 finished_stop = True
 
         return WalkStepResult(
@@ -923,154 +958,8 @@ class WalkLocomotionController:
             velocity_x=self.velocity_x,
             direction=self.direction,
             stride_phase=self.stride_phase,
-            gait_blend=self.gait_blend,
-            speed_ratio=self.speed_ratio,
-            is_active=self.is_active,
             finished_stop=finished_stop,
         )
-
-
-def _std_leg_gait_angles(phase: float) -> tuple[float, float]:
-    """基于正常步行生物力学 3 阶傅里叶平滑拟合计算标准立绘单腿 (hip_deg, knee_deg)。
-
-    全程 C∞ 无限阶光滑，彻底消除分段折角与急停顿挫（“噔噔感”）：
-    - 髋角：+17.5°（着地前伸）平滑过渡到 -14.5°（后蹬离地）；
-    - 膝角：保留自然双峰屈膝（着地缓冲 -9° → 支撑期伸直 -2° → 摆动期柔和折膝 -37°）。
-    """
-    hip = 1.5 + 16.0 * math.cos(phase) + 1.4 * math.sin(2.0 * phase)
-    knee = (
-        -13.583
-        + 2.701 * math.cos(phase)
-        + 13.733 * math.sin(phase)
-        + 6.187 * math.cos(2.0 * phase)
-        - 5.287 * math.sin(2.0 * phase)
-        - 0.178 * math.cos(3.0 * phase)
-        - 2.375 * math.sin(3.0 * phase)
-    )
-    return (hip, min(0.0, knee))
-
-
-def default_chibi_walk_kinematics() -> dict[str, float]:
-    return {
-        "leg_l_rot": 0.0,
-        "leg_l_tx": 0.0,
-        "leg_l_ty": 0.0,
-        "leg_r_rot": 0.0,
-        "leg_r_tx": 0.0,
-        "leg_r_ty": 0.0,
-        "arm_l_rot": 0.0,
-        "arm_r_rot": 0.0,
-        "arm_ty": 0.0,
-        "tail_rot": 0.0,
-        "body_ty": 0.0,
-        "body_rot": 0.0,
-    }
-
-
-def default_std_walk_kinematics() -> dict[str, float]:
-    return {
-        "front_hip": 0.0,
-        "front_knee": 0.0,
-        "back_hip": 0.0,
-        "back_knee": 0.0,
-        "front_arm_rot": 0.0,
-        "back_arm_rot": 0.0,
-        "tail_rot": 0.0,
-        "hip_tx": 0.0,
-        "hip_ty": 0.0,
-        "body_ty": 0.0,
-        "body_rot": 0.0,
-    }
-
-
-def compute_chibi_walk_kinematics(
-    phase: float,
-    scale: float,
-    blend: float = 1.0,
-    speed_ratio: float = 1.0,
-) -> dict[str, float]:
-    """计算 Q 版五部件步行骨架单帧关节转角与柔和起伏。
-
-    全程使用 C∞ 平滑谐波与升余弦抬脚曲线（无 max 折角），补偿原图左右腿基准倾角与
-    3/4 视角髋距，并让双臂相对同侧腿呈自然对侧摆动与轻微钟摆滞后。
-    """
-    b = clamp(blend, 0.0, 1.0)
-    spd = clamp(speed_ratio, 0.0, 1.25)
-    s_l = math.sin(phase)
-    s_r = -s_l
-    # 升余弦平方抬脚曲线：离地与落地导数均为 0，彻底消除顿挫感
-    lift_l = ((0.5 + 0.5 * math.cos(phase)) ** 2) * b
-    lift_r = ((0.5 - 0.5 * math.cos(phase)) ** 2) * b
-    # 倒立摆双倍频起伏：过支撑中点轻抬，落地缓冲柔和下沉
-    bounce = 0.5 + 0.5 * math.cos(2.0 * phase)
-    body_ty = -3.4 * bounce * scale * b
-    # 光滑骨盆微扭补偿（无折角），使后半步左右腿也清晰对称迈开
-    cross_push = 0.5 * (1.0 - s_l) * b
-    leg_l_tx = (2.0 * (-s_l) + 7.5 * cross_push) * scale * b
-    leg_r_tx = (-2.0 * (-s_l) - 10.5 * cross_push) * scale * b
-    # 手臂相对腿部带 0.26 rad 柔和钟摆滞后；猫尾带更大次级惯性滞后（0.75 rad）轻快摇摆
-    arm_wave = math.sin(phase - 0.26)
-    tail_rot = (2.0 + 10.5 * math.sin(phase - 0.75) + 2.8 * math.cos(2.0 * phase - 1.1)) * b
-    return {
-        "leg_l_rot": (-3.5 + 17.0 * s_l) * b,
-        "leg_l_tx": leg_l_tx,
-        "leg_l_ty": -lift_l * 5.8 * scale,
-        "leg_r_rot": (11.0 + 19.0 * s_r) * b,
-        "leg_r_tx": leg_r_tx,
-        "leg_r_ty": -lift_r * 6.2 * scale,
-        "arm_l_rot": (-4.0 - 20.0 * arm_wave) * b,
-        "arm_r_rot": (4.0 + 20.0 * arm_wave) * b,
-        "arm_ty": body_ty * 0.85,
-        "tail_rot": tail_rot,
-        "body_ty": body_ty,
-        "body_rot": (-1.8 * max(0.35, spd) + 1.4 * math.sin(2.0 * phase - 0.3)) * b,
-    }
-
-
-def compute_std_walk_kinematics(
-    phase: float,
-    scale: float,
-    blend: float = 1.0,
-    speed_ratio: float = 1.0,
-) -> dict[str, float]:
-    """计算标准立绘腿部、对侧双臂与躯干的 C∞ 平滑步行运动学。
-
-    用光滑双倍频正弦质心包络替代分段 max()，消除双脚交替瞬间的竖直折角跳变（“噔噔感”），
-    同时保证鞋底贴齐任务栏底边不裁切，并输出带自然钟摆滞后的前后对侧摆臂转角。
-    """
-    b = clamp(blend, 0.0, 1.0)
-    spd = clamp(speed_ratio, 0.0, 1.25)
-    raw_f_hip, raw_f_knee = _std_leg_gait_angles(phase)
-    raw_b_hip, raw_b_knee = _std_leg_gait_angles(phase + math.pi)
-    front_hip = raw_f_hip * b
-    front_knee = raw_f_knee * b
-    back_hip = raw_b_hip * b
-    back_knee = raw_b_knee * b
-
-    # 拟合自双点 2-link 正运动学的 C∞ 光滑质心竖直起伏（范围约 [-3.7, -0.3] * scale），零折角且不穿底
-    hip_ty = (-2.00 + 0.60 * math.cos(2.0 * phase) + 1.63 * math.sin(2.0 * phase)) * scale * b
-    torso_lag_ty = 0.9 * scale * math.sin(2.0 * phase - 0.75) * b
-    hip_tx = -1.0 * scale * math.cos(2.0 * phase) * b
-    body_rot = (-2.2 * max(0.3, spd) + 1.0 * math.sin(2.0 * phase - 0.5)) * b
-
-    # 自然对侧摆臂：左腿前迈（cos>0）时左臂向后摆（负角）、右臂向前探（正角），带 ~17° 放松钟摆滞后
-    front_arm_rot = (1.5 - 17.0 * math.cos(phase - 0.30)) * b
-    back_arm_rot = (2.5 + 18.0 * math.cos(phase - 0.30)) * b
-    # 猫尾随步态与骨盆起伏做柔和次级惯性摆动（滞后 ~50°），轻盈灵动且不穿插衣摆/小腿
-    tail_rot = (-2.0 + 8.0 * math.sin(phase - 0.85) + 2.2 * math.sin(2.0 * phase - 1.3)) * b
-    return {
-        "front_hip": front_hip,
-        "front_knee": front_knee,
-        "back_hip": back_hip,
-        "back_knee": back_knee,
-        "front_arm_rot": front_arm_rot,
-        "back_arm_rot": back_arm_rot,
-        "tail_rot": tail_rot,
-        "hip_tx": hip_tx,
-        "hip_ty": hip_ty,
-        "body_ty": hip_ty + torso_lag_ty,
-        "body_rot": body_rot,
-    }
 
 
 # ==================== Secondary Springs & Unified Motion Engine ====================
@@ -1206,6 +1095,31 @@ class InertialTiltSpring:
         return self.angle
 
 
+class FollowSpring:
+    """欠阻尼跟随弹簧：把行走加减速转成头发、衣摆与躯干的惯性拖曳和回摆。"""
+
+    def __init__(self, omega: float, zeta: float) -> None:
+        self.omega = float(omega)
+        self.zeta = float(zeta)
+        self.value = 0.0
+        self.vel = 0.0
+
+    def reset(self) -> None:
+        self.value = 0.0
+        self.vel = 0.0
+
+    def step(self, target: float, dt: float) -> float:
+        step_dt = min(max(dt, 0.0), 0.05)
+        if step_dt > 0.0:
+            substeps = max(1, int(math.ceil(step_dt * 240.0)))
+            sub_dt = step_dt / float(substeps)
+            for _ in range(substeps):
+                accel = self.omega**2 * (target - self.value) - 2.0 * self.zeta * self.omega * self.vel
+                self.vel += accel * sub_dt
+                self.value += self.vel * sub_dt
+        return self.value
+
+
 @dataclass(frozen=True)
 class PoseMotionInput:
     """单帧姿态运动学计算所需的纯状态快照（无 Qt 窗口依赖）。"""
@@ -1230,11 +1144,6 @@ class PoseMotionInput:
     clip_source_facing: int = 1
     use_std_walk_rig: bool = False
     use_chibi_walk_rig: bool = False
-    std_rig_complete: bool = False
-    chibi_rig_complete: bool = False
-    walk_phase: Optional[float] = None
-    walk_gait_blend: Optional[float] = None
-    walk_speed_ratio: Optional[float] = None
     throw_vy: float = 0.0
     is_ground_sliding: bool = False
     snap: bool = False
@@ -1258,9 +1167,13 @@ class PetMotionEngine:
         self.drag_vel_y = 0.0
         self.subpixel_x = 0.0
         self.subpixel_y = 0.0
-        self.chibi_kinematics = default_chibi_walk_kinematics()
-        self.std_kinematics = default_std_walk_kinematics()
+        self.walk_drag_spring = FollowSpring(omega=9.0, zeta=0.36)
+        self.walk_lean_spring = FollowSpring(omega=11.0, zeta=0.72)
+        self.chibi_kinematics = compute_chibi_walk_kinematics(0.0, 1.0, 0.0, 0.0)
+        self.std_kinematics = compute_std_walk_kinematics(0.0, 1.0, 0.0, 0.0)
         self.snapshot = TransformSnapshot()
+        self._rig_walking = False
+        self._pose_swap_elapsed = WALK_POSE_SWAP_SEC
 
     def set_subpixel_offset(self, ox: float, oy: float) -> None:
         self.subpixel_x = clamp(ox, -0.75, 0.75)
@@ -1358,6 +1271,43 @@ class PetMotionEngine:
             self.drag_tilt_vx = 0.0
             self.drag_vel_y = 0.0
 
+    def _step_walk_presentation(self, state: PoseMotionInput) -> float:
+        """推进行走惯性弹簧与立绘互换侧转，返回本帧水平投影宽度。"""
+        walking = state.is_walking and self.walk.is_active
+        accel = self.walk.accel_ratio if walking else 0.0
+        if walking:
+            self.walk_drag_spring.step(accel, state.dt)
+            self.walk_lean_spring.step(accel, state.dt)
+        else:
+            self.walk_drag_spring.reset()
+            self.walk_lean_spring.reset()
+
+        rig_walking = walking and (state.use_std_walk_rig or state.use_chibi_walk_rig)
+        if rig_walking != self._rig_walking:
+            # 起步或自然收步触发侧转展开；被点击、拖拽打断时直接恢复，保证交互即时响应
+            if rig_walking or self.walk.finished_gracefully:
+                self._pose_swap_elapsed = 0.0
+            self._rig_walking = rig_walking
+        if state.is_dragging or state.mouse_down or state.is_falling:
+            self._pose_swap_elapsed = WALK_POSE_SWAP_SEC
+        width = self.walk.turn_width if walking else 1.0
+        if self._pose_swap_elapsed < WALK_POSE_SWAP_SEC:
+            opened = ease_out_cubic(self._pose_swap_elapsed / WALK_POSE_SWAP_SEC)
+            width *= WALK_POSE_SWAP_WIDTH + (1.0 - WALK_POSE_SWAP_WIDTH) * opened
+            self._pose_swap_elapsed += max(0.0, state.dt)
+        return width
+
+    def _update_walk_rig(self, state: PoseMotionInput) -> None:
+        """由行走状态机的锁脚结果与惯性弹簧反解当前画风的骨架关节。"""
+        walk = self.walk
+        pose = (walk.stride_phase, state.scale, walk.gait_blend, walk.speed_ratio)
+        feet = walk.feet.poses()
+        drag, lean = self.walk_drag_spring.value, self.walk_lean_spring.value
+        if state.use_std_walk_rig:
+            self.std_kinematics = compute_std_walk_kinematics(*pose, feet=feet, drag=drag, lean=lean)
+        else:
+            self.chibi_kinematics = compute_chibi_walk_kinematics(*pose, feet=feet, drag=drag, lean=lean)
+
     def evaluate(self, state: PoseMotionInput) -> TransformSnapshot:
         """根据当前业务姿态快照推进所有阻尼/弹簧/骨骼状态并返回最终渲染变换。"""
         self.bristle_burst.advance(state.dt)
@@ -1375,7 +1325,8 @@ class PetMotionEngine:
         impulse_sy = 1.0
         s = state.scale
         t = state.anim_time
-        walk_blend = self.damper.walk_blend
+        walk_width = self._step_walk_presentation(state)
+        uses_rig = state.use_std_walk_rig or state.use_chibi_walk_rig
 
         if state.docked_side != DockSide.NONE:
             if not state.is_animated_clip:
@@ -1426,19 +1377,11 @@ class PetMotionEngine:
                 facing_sign = 1.0 if (state.walk_dir * state.clip_source_facing) >= 0 else -1.0
             else:
                 facing_sign = -1.0 if state.walk_dir > 0 else 1.0
-            eff_blend = walk_blend if state.walk_gait_blend is None else state.walk_gait_blend
-            eff_speed = 1.0 if state.walk_speed_ratio is None else state.walk_speed_ratio
-            if not state.mouse_down:
-                if state.use_std_walk_rig and state.std_rig_complete:
-                    std_phase = t * STD_WALK_FALLBACK_OMEGA if state.walk_phase is None else state.walk_phase
-                    self.std_kinematics = compute_std_walk_kinematics(std_phase, s, eff_blend, eff_speed)
-                elif state.use_chibi_walk_rig and state.chibi_rig_complete:
-                    chibi_phase = t * CHIBI_WALK_FALLBACK_OMEGA if state.walk_phase is None else state.walk_phase
-                    self.chibi_kinematics = compute_chibi_walk_kinematics(chibi_phase, s, eff_blend, eff_speed)
-                elif not state.is_animated_clip:
-                    fallback_phase = t * 9.8 if state.walk_phase is None else state.walk_phase
-                    ty = -abs(math.sin(fallback_phase)) * 6.5 * s * eff_blend
-                    angle = math.sin(fallback_phase) * 2.8 * state.walk_dir * eff_blend
+            if not (state.mouse_down or uses_rig or state.is_animated_clip):
+                # 缺少骨架与动态素材时，静态立绘按同一步频做简单颠步
+                phase = self.walk.stride_phase
+                ty = -abs(math.sin(phase)) * 6.5 * s * self.walk.gait_blend
+                angle = math.sin(phase) * 2.8 * state.walk_dir * self.walk.gait_blend
         elif state.override_pose in (PetState.ANNOYED, PetState.PUFFED, PetState.REDHOT):
             if state.override_pose == PetState.REDHOT:
                 impulse_tx = (math.sin(t * 62.0) * 0.7 + math.cos(t * 97.0) * 0.3) * (4.2 * s)
@@ -1498,10 +1441,12 @@ class PetMotionEngine:
                 sy = 1.0 + 0.012 * math.sin(t * 1.9)
                 sx = 1.0 - 0.005 * math.sin(t * 1.9)
 
-        if state.use_std_walk_rig and not state.is_walking:
-            std_phase = t * STD_WALK_FALLBACK_OMEGA if state.walk_phase is None else state.walk_phase
-            eff_blend = walk_blend if state.walk_gait_blend is None else state.walk_gait_blend
-            self.std_kinematics = compute_std_walk_kinematics(std_phase, s, eff_blend, 0.0)
+        if uses_rig:
+            # 骨架朝向始终跟随行走方向，避免打断瞬间在换回立绘前突然镜像
+            facing_sign = -1.0 if state.walk_dir > 0 else 1.0
+            # 按住鼠标时定格当前步态；行走被打断但骨架尚未换下时，状态机已归零，自然呈现并脚站姿
+            if not (state.is_walking and state.mouse_down):
+                self._update_walk_rig(state)
         if state.is_dozing:
             if not state.is_animated_clip:
                 sy = 1.0 + 0.016 * math.sin(t * 1.2)
@@ -1540,7 +1485,7 @@ class PetMotionEngine:
             snap=state.snap,
         )
 
-        final_sx = damped.scale_x * impulse_sx
+        final_sx = damped.scale_x * impulse_sx * walk_width
         final_sy = damped.scale_y * impulse_sy
         final_angle = damped.angle + impulse_angle
         final_tx = damped.trans_x + impulse_tx + self.subpixel_x
