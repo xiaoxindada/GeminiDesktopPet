@@ -6387,7 +6387,6 @@ class PetWindow(QWidget):
             self._bubble_text_lbl.setText(message)
             if already_showing_sync:
                 # 同步消息在非聊天模式下沿用普通气泡自适应尺寸；续写保留滚动位置，新消息回到顶部。
-                self._bubble_scroll.setWidgetResizable(True)
                 self._relayout_stage_top()
                 bar.setValue(
                     min(saved_scroll, bar.maximum())
