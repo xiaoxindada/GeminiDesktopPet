@@ -490,58 +490,55 @@ class AntigravityChatSyncService:
         finally:
             connection.close()
 
-    def _candidates(self) -> list[tuple[int, int, Path]]:
-        candidates: list[tuple[int, int, Path]] = []
+    def _scan(self) -> list[tuple[int, int, str, int]]:
+        """列举全部会话库，按最近活跃倒序返回 (mtime, 总大小, 路径, WAL 大小)。
+
+        历史库直接用目录列举自带的元数据，不再逐个查询；只有带 -wal 的库可能正被写入、
+        目录元数据会滞后，才单独查询实时状态。
+        """
+        ranked: list[tuple[int, int, str, int]] = []
         for directory in self._dirs:
             try:
-                files = list(directory.glob("*.db"))
+                with os.scandir(directory) as it:
+                    entries = {entry.name: entry for entry in it}
             except OSError:
                 continue
-            for path in files:
+            for name, entry in entries.items():
+                if not name.lower().endswith(".db"):
+                    continue
+                has_wal = f"{name}-wal" in entries
                 try:
-                    stat = path.stat()
+                    stat = os.stat(entry.path) if has_wal else entry.stat()
                 except OSError:
                     continue
-                mtime_ns = stat.st_mtime_ns
-                size = stat.st_size
-                try:
-                    wal = os.stat(f"{path}-wal")
-                    if wal.st_mtime_ns > mtime_ns:
-                        mtime_ns = wal.st_mtime_ns
-                    size += wal.st_size
-                except OSError:
-                    pass
-                candidates.append((mtime_ns, size, path))
-        candidates.sort(reverse=True)
-        return candidates
+                mtime_ns, size, wal_size = stat.st_mtime_ns, stat.st_size, 0
+                if has_wal:
+                    try:
+                        wal = os.stat(f"{entry.path}-wal")
+                        mtime_ns = max(mtime_ns, wal.st_mtime_ns)
+                        wal_size = wal.st_size
+                    except OSError:
+                        pass
+                ranked.append((mtime_ns, size + wal_size, entry.path, wal_size))
+        ranked.sort(reverse=True)
+        return ranked
 
     def candidate_paths(self, limit: int = 12) -> list[Path]:
         """按最近活跃时间倒序返回候选会话库路径，并额外保留非空 WAL 活跃库。"""
-        ranked = self._candidates()
-        result: list[Path] = []
-        seen: set[str] = set()
-        for _mtime, _size, path in ranked[: max(1, limit)]:
-            key = str(path)
-            seen.add(key)
-            result.append(path)
-        for _mtime, _size, path in ranked[max(1, limit) :]:
-            key = str(path)
-            if key in seen:
-                continue
-            try:
-                if os.stat(f"{path}-wal").st_size > 0:
-                    seen.add(key)
-                    result.append(path)
-            except OSError:
-                continue
-        return result
+        top = max(1, limit)
+        return [
+            Path(path)
+            for index, (_mtime, _size, path, wal_size) in enumerate(self._scan())
+            if index < top or wal_size > 0
+        ]
 
     def newest_path(self) -> Optional[Path]:
-        candidates = self._candidates()
-        return candidates[0][2] if candidates else None
+        ranked = self._scan()
+        return Path(ranked[0][2]) if ranked else None
 
     def latest_conversation(self) -> Optional[SyncedConversation]:
-        for mtime_ns, size, path in self._candidates():
+        for mtime_ns, size, path_str, _wal_size in self._scan():
+            path = Path(path_str)
             try:
                 conversation = self.read_conversation(path, mtime_ns, size)
             except (sqlite3.Error, OSError, ValueError) as exc:
