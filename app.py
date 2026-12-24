@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import os
 import sys
 import threading
@@ -693,6 +694,9 @@ def run_gui_app(args: list[str]) -> int:
     coordinator = PetApplicationCoordinator(qt_app, args, main_mutex)
     # 保持强引用避免 GC 回收 coordinator
     qt_app.setProperty("_gemini_pet_coordinator", coordinator)
+    # 启动期对象基本常驻，移出回收扫描范围，避免运行中完整 GC 停顿二十多毫秒造成掉帧
+    gc.collect()
+    gc.freeze()
     exit_code = int(qt_app.exec())
     if coordinator._shutdown_workers_timed_out:
         # 配置、托盘和守护已清理，结束进程可释放阻塞中的网络任务和文件句柄。
