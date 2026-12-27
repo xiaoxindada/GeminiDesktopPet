@@ -673,6 +673,23 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
                     self.assertAlmostEqual(pet._anim_time, elapsed, places=6)
                     elapsed = finished + schedule.call_args.args[0] / 1000
 
+    def test_ambient_particles_follow_elapsed_time(self) -> None:
+        pet = self._animation_pet()
+        pet._settings.particles_enabled = True
+        with patch("views.pet_window.random.random") as draw, patch.object(pet, "_spawn_particle") as spawn:
+            for pose, expected in ((PetState.FLOAT, 48), (PetState.THINKING, 24), (PetState.SLEEPING, 24)):
+                pet._override_pose = pose
+                pet._is_sleeping = pose == PetState.SLEEPING
+                for hz in (60, 144, 240, 360):
+                    spawn.reset_mock()
+                    # 均匀采样概率区间，避免随机波动让测试偶发失败。
+                    for i in range(10 * hz):
+                        draw.return_value = (i + 0.5) / (10 * hz)
+                        pet._emit_ambient_particles(1.0 / hz)
+                    draw.return_value = 0.0
+                    pet._emit_ambient_particles(0.0)
+                    self.assertEqual(spawn.call_count, expected, (pose, hz))
+
     def test_visual_anchor_centers_on_body_despite_side_prop(self) -> None:
         # 左侧厚实躯干 + 右侧细长外伸道具：重心应偏向躯干（< 0.45）而非包围盒中点 0.5
         img = QImage(120, 120, QImage.Format.Format_ARGB32)

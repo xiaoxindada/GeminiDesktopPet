@@ -2927,30 +2927,29 @@ class PetWindow(QWidget):
         )
         self._pace_next_frame_tick(now_perf, from_timer=from_timer)
 
-    def _emit_ambient_particles(self) -> None:
+    def _emit_ambient_particles(self, dt: float) -> None:
         """按当前姿态周期/概率生成怒气、晕眩、思考、漂浮与打盹 Zzz 氛围粒子。"""
-        if self._settings.docked_side == DockSide.NONE:
+        if dt <= 0.0:
+            return
+        # 保留原来 60 Hz 下的每秒期望数量。仅刷新姿态时 dt 为 0，不额外生成。
+        bubble_chance = 2.4 * dt
+        float_chance = 4.8 * dt
+        if self._settings.particles_enabled and self._settings.docked_side == DockSide.NONE:
             if self._override_pose == PetState.REDHOT and not (
                 self._is_dragging and self._is_sync_working_locked()
             ):
                 now_mono = time.monotonic()
-                if (
-                    self._settings.particles_enabled
-                    and (now_mono - self._bristle_last_particle_mono) >= 0.28
-                ):
+                if (now_mono - self._bristle_last_particle_mono) >= 0.28:
                     self._spawn_bristle_particles(1)
                     self._bristle_last_particle_mono = now_mono
             elif not self._is_dragging and not self._is_walking:
                 if self._override_pose == PetState.DIZZY:
                     now_mono = time.monotonic()
-                    if (
-                        self._settings.particles_enabled
-                        and (now_mono - self._dizzy_last_particle_mono) >= 0.42
-                    ):
+                    if (now_mono - self._dizzy_last_particle_mono) >= 0.42:
                         self._spawn_dizzy_particles(1)
                         self._dizzy_last_particle_mono = now_mono
                 elif self._override_pose == PetState.THINKING:
-                    if self._settings.particles_enabled and random.random() < 0.04:
+                    if random.random() < bubble_chance:
                         self._spawn_particle(
                             "💭",
                             "#C4B5FD",
@@ -2965,7 +2964,7 @@ class PetWindow(QWidget):
                     or self._current_state == PetState.FLOAT
                     or self._override_pose == PetState.FLOAT
                 ):
-                    if self._settings.particles_enabled and random.random() < 0.08:
+                    if random.random() < float_chance:
                         self._spawn_particle(
                             "✦",
                             "#A78BFA",
@@ -2978,7 +2977,7 @@ class PetWindow(QWidget):
 
         # Zzz 属于打盹反馈，贴边时也要出现，独立于贴边分支之外
         dozing = self._is_sleeping or (self._is_dozing() and self._override_pose is None)
-        if dozing and random.random() < 0.04:
+        if dozing and random.random() < bubble_chance:
             zzz_x, zzz_y = self._doze_zzz_anchor()
             self._spawn_particle("Zzz", "#93C5FD", zzz_x, zzz_y, 12.0, -22.0, 1.8)
 
@@ -3018,7 +3017,7 @@ class PetWindow(QWidget):
             snap=snap,
         )
         self._final_transform = self._motion_engine.evaluate(motion_input)
-        self._emit_ambient_particles()
+        self._emit_ambient_particles(dt)
 
     def _head_click_ratio(self) -> float:
         return 0.26 if self._settings.style_mode == PetStyleMode.STANDARD else 0.45
