@@ -1,4 +1,4 @@
-"""Main translucent desktop pet window with 60fps animations, walk rigs, bubbles, and menus."""
+"""Main translucent desktop pet window with animations, walk rigs, bubbles, and menus."""
 
 from __future__ import annotations
 
@@ -725,8 +725,6 @@ class PetWindow(QWidget):
         self._last_tick_perf = time.perf_counter()
         self._frame_target_period_s = 1.0 / 60.0
         self._frame_next_deadline_perf: Optional[float] = None
-        # 帧循环已对齐的屏幕刷新周期；0 表示未对齐，按定时器实际间隔推进
-        self._frame_refresh_s = 0.0
         # 最近一次画到窗口上的内容；None 表示画面含粒子等铺满舞台的效果，下一帧须整窗重绘
         self._painted_stage: Optional[_PaintedStage] = None
         self._frame_loop_active = False
@@ -1488,7 +1486,6 @@ class PetWindow(QWidget):
         """用单发 deadline 累加器精确调度下一帧，避免重复型 QTimer 频繁 setInterval 触发 23ms 拍频抖动。"""
         if not from_timer or not self._frame_loop_active or self._closing_handled:
             self._frame_next_deadline_perf = None
-            self._frame_refresh_s = 0.0
             return
         # 换屏或刷新率变化（如插拔电源）后立即跟随
         self._sync_frame_target_period()
@@ -1504,11 +1501,8 @@ class PetWindow(QWidget):
         timing = get_dwm_refresh_timing()
         # 多屏刷新率不同时系统只报告主节拍，与本屏不符则退回普通定时
         if timing is not None and abs(timing[0] - period) <= period * 0.03:
-            self._frame_refresh_s = timing[0]
             delay = align_delay_to_refresh(delay, *timing)
             self._frame_next_deadline_perf = now + delay
-        else:
-            self._frame_refresh_s = 0.0
         delay_ms = max(1, min(33, int(round(delay * 1000.0))))
         self._frame_timer.start(delay_ms)
 
@@ -2532,7 +2526,7 @@ class PetWindow(QWidget):
         self._sound.play(PetSoundEffect.CHIME)
         self._spawn_star_burst(self.width() * 0.5, self.height() - self._sprite_height_px() * 0.5, 5)
 
-    # ==================== 60fps Loop & Kinematics ====================
+    # ==================== Frame Loop & Kinematics ====================
 
     def _on_frame_timer_timeout(self) -> None:
         self._frame_timer_tick(_from_timer=True)
@@ -2541,16 +2535,11 @@ class PetWindow(QWidget):
         from_timer = _from_timer
         now = datetime.now(timezone.utc)
         now_perf = time.perf_counter()
+        # DWM 只校准下一次唤醒。物理和动画按实际间隔推进，逐帧取整会丢失累计时间。
         if self._last_tick_utc != self._last_tick_utc_recorded:
             dt = max(0.001, min(0.05, (now - self._last_tick_utc).total_seconds()))
         else:
             dt = max(0.001, min(0.05, now_perf - self._last_tick_perf))
-        refresh = self._frame_refresh_s
-        if from_timer and refresh > 0.0:
-            # 画面按整数个刷新周期呈现，动画也按同样步长推进，滤掉定时器的毫秒级抖动
-            beats = round(dt / refresh)
-            if beats >= 1 and abs(dt - beats * refresh) < refresh * 0.3:
-                dt = beats * refresh
         self._last_tick_utc = now
         self._last_tick_utc_recorded = now
         self._last_tick_perf = now_perf

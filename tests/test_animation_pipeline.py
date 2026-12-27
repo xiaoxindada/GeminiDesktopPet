@@ -650,6 +650,29 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
                     previous = current
             self.assertEqual(checked, {-1, 1})
 
+    def test_refresh_alignment_does_not_lose_elapsed_time(self) -> None:
+        pet = self._animation_pet()
+        pet._frame_loop_active = True
+        for hz, work_ms in ((60, 18), (144, 7), (240, 4), (360, 2)):
+            refresh = pet._frame_target_period_s = 1.0 / hz
+            pet._frame_next_deadline_perf = None
+            pet._last_tick_perf = pet._anim_time = 0.0
+            elapsed = refresh
+            with (
+                patch.object(pet, "_sync_frame_target_period"),
+                patch.object(pet._frame_timer, "start") as schedule,
+                patch("views.pet_window.get_dwm_refresh_timing") as timing,
+                patch("views.pet_window.time.perf_counter") as clock,
+            ):
+                for _ in range(200):
+                    # 一帧工作结束后，实际等待时间由项目自己的毫秒级定时器调度给出。
+                    finished = elapsed + work_ms / 1000
+                    clock.side_effect = (elapsed, finished)
+                    timing.return_value = (refresh, finished % refresh)
+                    pet._frame_timer_tick(_from_timer=True)
+                    self.assertAlmostEqual(pet._anim_time, elapsed, places=6)
+                    elapsed = finished + schedule.call_args.args[0] / 1000
+
     def test_visual_anchor_centers_on_body_despite_side_prop(self) -> None:
         # 左侧厚实躯干 + 右侧细长外伸道具：重心应偏向躯干（< 0.45）而非包围盒中点 0.5
         img = QImage(120, 120, QImage.Format.Format_ARGB32)
