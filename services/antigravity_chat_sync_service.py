@@ -500,21 +500,23 @@ class AntigravityChatSyncService:
         for directory in self._dirs:
             try:
                 with os.scandir(directory) as it:
-                    entries = {entry.name: entry for entry in it}
+                    # Windows 上 SQLite 可能用另一种大小写打开主库。索引按系统规则匹配，
+                    # 实际读取仍用目录列出的原始路径。
+                    entries = {os.path.normcase(entry.name): entry for entry in it}
             except OSError:
                 continue
-            for name, entry in entries.items():
-                if not name.lower().endswith(".db"):
+            for key, entry in entries.items():
+                if not key.lower().endswith(".db"):
                     continue
-                has_wal = f"{name}-wal" in entries
+                wal_entry = entries.get(f"{key}-wal")
                 try:
-                    stat = os.stat(entry.path) if has_wal else entry.stat()
+                    stat = os.stat(entry.path) if wal_entry is not None else entry.stat()
                 except OSError:
                     continue
                 mtime_ns, size, wal_size = stat.st_mtime_ns, stat.st_size, 0
-                if has_wal:
+                if wal_entry is not None:
                     try:
-                        wal = os.stat(f"{entry.path}-wal")
+                        wal = os.stat(wal_entry.path)
                         mtime_ns = max(mtime_ns, wal.st_mtime_ns)
                         wal_size = wal.st_size
                     except OSError:

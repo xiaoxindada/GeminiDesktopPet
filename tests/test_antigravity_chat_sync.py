@@ -72,6 +72,30 @@ def _create_db(path: Path, rows: list[tuple]) -> None:
 
 
 class TestAntigravityChatSync(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows 路径大小写匹配")
+    def test_mixed_case_wal_counts_for_ranking_and_candidate_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = AntigravityChatSyncService((root,))
+            db = root / "Example.db"
+            wal = root / "example.db-wal"
+            db.touch()
+            wal.write_bytes(b"nonempty")
+            now = time.time()
+            os.utime(db, (now - 60, now - 60))
+            for i in range(12):
+                newer = root / f"other{i}.db"
+                newer.touch()
+                os.utime(newer, (now - 30, now - 30))
+            os.utime(wal, (now, now))
+            self.assertEqual(service.newest_path().name, db.name)
+            # 即使活跃时间排到第 13 位，非空 WAL 也必须使该库进入并发会话探测。
+            os.utime(wal, (now - 45, now - 45))
+            self.assertIn(db, service.candidate_paths(12))
+            wal.write_bytes(b"")
+            os.utime(wal, (now - 45, now - 45))
+            self.assertNotIn(db, service.candidate_paths(12))
+
     def test_extracts_messages_thinking_and_tool_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.db"
