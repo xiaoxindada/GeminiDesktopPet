@@ -830,9 +830,10 @@ class WalkLocomotionController:
         self.finished_gracefully = False
 
     def _begin_stride(self, scale: float) -> None:
+        turning = self.state == WalkLocomotionState.TURNING
         self.state = WalkLocomotionState.WALKING
         self.velocity_x = float(self.direction) * WALK_START_SPEED * scale
-        self.feet.begin(self.feet.profile)
+        self.feet.begin(self.feet.profile, turning=turning)
 
     def _begin_turn(self, new_direction: int) -> None:
         self.state = WalkLocomotionState.TURNING
@@ -876,10 +877,11 @@ class WalkLocomotionController:
             return WalkStepResult(x, 0.0, self.direction, self.stride_phase, False)
 
         profile = STD_GAIT if is_standard else CHIBI_GAIT
-        self.feet.profile = profile
+        self.feet.switch_profile(profile)
         base_speed = profile.cruise_speed * s * self.pace_factor
         turn_decel = WALK_TURN_DECEL_PX_S2 * s
-        start_x = next_x = float(x)
+        # 换画风或工作区缩小时，窗口被夹回屏内的位移不属于这一步的行程。
+        start_x = next_x = clamp(float(x), min_x, max_x)
         room = (max_x - next_x) if self.direction > 0 else (next_x - min_x)
         start_vx = self.velocity_x
         stop_decel: Optional[float] = None
@@ -1297,16 +1299,24 @@ class PetMotionEngine:
             self._pose_swap_elapsed += max(0.0, state.dt)
         return width
 
-    def _update_walk_rig(self, state: PoseMotionInput) -> None:
+    def _update_walk_rig(self, state: PoseMotionInput, width: float) -> None:
         """由行走状态机的锁脚结果与惯性弹簧反解当前画风的骨架关节。"""
         walk = self.walk
+        # 菜单切换形象会先以 dt=0 重绘，不能等下一次物理步进才更新步态。
+        walk.feet.switch_profile(STD_GAIT if state.use_std_walk_rig else CHIBI_GAIT)
         pose = (walk.stride_phase, state.scale, walk.gait_blend, walk.speed_ratio)
         feet = walk.feet.poses()
         drag, lean = self.walk_drag_spring.value, self.walk_lean_spring.value
+        # 骨架只收窄上身，保留髋部宽度以免双腿脱节。脚底始终在未缩放的地面坐标系内。
+        torso_width = max(0.5, width)
         if state.use_std_walk_rig:
-            self.std_kinematics = compute_std_walk_kinematics(*pose, feet=feet, drag=drag, lean=lean)
+            self.std_kinematics = compute_std_walk_kinematics(
+                *pose, feet=feet, drag=drag, lean=lean, torso_width=torso_width
+            )
         else:
-            self.chibi_kinematics = compute_chibi_walk_kinematics(*pose, feet=feet, drag=drag, lean=lean)
+            self.chibi_kinematics = compute_chibi_walk_kinematics(
+                *pose, feet=feet, drag=drag, lean=lean, torso_width=torso_width
+            )
 
     def evaluate(self, state: PoseMotionInput) -> TransformSnapshot:
         """根据当前业务姿态快照推进所有阻尼/弹簧/骨骼状态并返回最终渲染变换。"""
@@ -1446,7 +1456,7 @@ class PetMotionEngine:
             facing_sign = -1.0 if state.walk_dir > 0 else 1.0
             # 按住鼠标时定格当前步态；行走被打断但骨架尚未换下时，状态机已归零，自然呈现并脚站姿
             if not (state.is_walking and state.mouse_down):
-                self._update_walk_rig(state)
+                self._update_walk_rig(state, walk_width)
         if state.is_dozing:
             if not state.is_animated_clip:
                 sy = 1.0 + 0.016 * math.sin(t * 1.2)
@@ -1485,7 +1495,7 @@ class PetMotionEngine:
             snap=state.snap,
         )
 
-        final_sx = damped.scale_x * impulse_sx * walk_width
+        final_sx = damped.scale_x * impulse_sx * (1.0 if uses_rig else walk_width)
         final_sy = damped.scale_y * impulse_sy
         final_angle = damped.angle + impulse_angle
         final_tx = damped.trans_x + impulse_tx + self.subpixel_x

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from models.pet_settings import DockSide, PetSettings, PetStyleMode
 from models.pet_state import PetState
+from services import stage_renderer, walk_gait
 from services.action_clip import (
     AnimatedWebpClip,
     StaticSpriteClip,
@@ -527,11 +528,127 @@ class TestPetPhysics(unittest.TestCase):
                     now += delay
                 self.assertAlmostEqual((now % refresh) / refresh, 0.25, delta=0.02)
 
+    def test_changing_style_preserves_the_next_liftoff(self) -> None:
+        # 两种 duty 之间切换画风，原本尚未离地的脚不能错过新步态的抬脚时机。
+        for hz in (30, 60, 144, 240):
+            ctrl = WalkLocomotionController()
+            ctrl.start(1, pace_factor=1.0)
+            x = 100.0
+            switched = lifted = False
+            for frame in range(4 * hz):
+                foot = ctrl.feet.front
+                if frame > hz and CHIBI_GAIT.duty <= foot.cycle < STD_GAIT.duty:
+                    switched = True
+                x = ctrl.step(
+                    1 / hz, x=x, min_x=0, max_x=1000, scale=1, is_standard=not switched
+                ).x
+                if switched:
+                    lifted |= foot.swinging
+                    pose = compute_chibi_walk_kinematics(ctrl.stride_phase, 1, feet=ctrl.feet.poses())
+                    self.assertLess(max(pose["leg_l_len"], pose["leg_r_len"]), 1.3)
+            self.assertTrue(switched and lifted)
+
+    def test_turn_reuses_the_two_landing_positions(self) -> None:
+        for standard in (False, True):
+            ctrl = WalkLocomotionController()
+            ctrl.start(1, pace_factor=1.0)
+            x = 681.0
+            for _ in range(150):
+                previous = (ctrl.feet.front.offset, ctrl.feet.back.offset)
+                res = ctrl.step(1 / 60, x=x, min_x=0, max_x=800, scale=1, is_standard=standard)
+                if res.direction < 0:
+                    # 镜像后左右脚交换，只有刚刚离地的那只脚可以开始挪动。
+                    for foot, old in zip((ctrl.feet.front, ctrl.feet.back), reversed(previous)):
+                        self.assertAlmostEqual(res.x - foot.offset, x + old, delta=0.5)
+                    break
+                x = res.x
+            else:
+                self.fail("未触发折返")
+
 
 class TestActionClipAndStagePipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
+
+    def _animation_pet(self, style: PetStyleMode = PetStyleMode.STANDARD) -> PetWindow:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mgr = SpriteManager()
+        self.addCleanup(mgr.dispose)
+        mgr.preload_all()
+        pet = PetWindow(
+            PetSettings(
+                scale=1.0, style_mode=style, auto_walk=True,
+                chat_sync_enabled=False, sound_enabled=False, show_speech_bubble=False,
+            ),
+            Mock(settings_path=Path(tmp.name) / "settings.json"),
+            mgr,
+            SoundService(),
+            SystemMonitorService(),
+            GeminiChatService(),
+        )
+        self.addCleanup(pet.close)
+        pet.apply_settings_to_window()
+        pet._frame_timer.stop()
+        pet._ai_timer.stop()
+        return pet
+
+    def test_painted_support_foot_stays_on_ground_during_turn(self) -> None:
+        # 在鞋层提交给 Qt 的位置取样，覆盖关节、转身投影以及窗口的亚像素补偿。
+        draw = stage_renderer.draw_pixmap_uniform
+        for style in (PetStyleMode.STANDARD, PetStyleMode.CHIBI):
+            pet = self._animation_pet(style)
+            std = style == PetStyleMode.STANDARD
+            pet._get_work_area = lambda *_: QRect(0, 0, 1050 if std else 1102, 900)
+            pet._actual_logical_window_x = float
+            pet.move(681, 300)
+            pet._start_walking(1)
+            ctrl = pet._motion_engine.walk
+            ctrl.pace_factor = 1.0
+            rig = pet._active_walk_rig()
+            shoes = (
+                (rig.std_front_foot, rig.std_back_foot) if std else (rig.chibi_foot_l, rig.chibi_foot_r)
+            )
+            shapes = (
+                (walk_gait._STD_FOOT,) * 2 if std else (walk_gait._CHIBI_FOOT_L, walk_gait._CHIBI_FOOT_R)
+            )
+            unit = 300 / 977 if std else 240 / 640
+            image = QImage(pet.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(0)
+            previous = {}
+            checked = set()
+
+            def record(painter, pixmap, target):
+                for i, shoe in enumerate(shoes):
+                    if pixmap is not shoe or (ctrl.feet.front, ctrl.feet.back)[i].swinging:
+                        continue
+                    shape = shapes[i]
+                    matrix = painter.worldTransform()
+                    # 鞋跟着地和脚尖蹬离分别绕不同支点滚动，只比较连续支撑的同一支点。
+                    pitch = math.degrees(math.asin(matrix.m12())) + shape.art_pitch
+                    pivot = shape.heel if pitch > 0 else shape.toe
+                    point = matrix.map(QPointF(*pivot) * unit)
+                    current[ctrl.direction, i, pivot] = pet.x() + point.x()
+                draw(painter, pixmap, target)
+
+            pet._last_tick_perf = 0.0
+            with (
+                patch.object(stage_renderer, "draw_pixmap_uniform", record),
+                patch("views.pet_window.time.perf_counter") as clock,
+            ):
+                for frame in range(1, 110):
+                    clock.return_value = frame / 60
+                    pet._frame_timer_tick()
+                    current = {}
+                    with QPainter(image) as painter:
+                        pet._paint_stage(painter)
+                    for key in previous.keys() & current.keys():
+                        self.assertAlmostEqual(previous[key], current[key], delta=0.02)
+                        if ctrl.turn_width < 0.8:
+                            checked.add(ctrl.direction)
+                    previous = current
+            self.assertEqual(checked, {-1, 1})
 
     def test_visual_anchor_centers_on_body_despite_side_prop(self) -> None:
         # 左侧厚实躯干 + 右侧细长外伸道具：重心应偏向躯干（< 0.45）而非包围盒中点 0.5

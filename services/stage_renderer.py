@@ -24,6 +24,8 @@ from services.walk_gait import (
     CHIBI_ART_SIZE,
     CHIBI_HIP_L,
     CHIBI_HIP_R,
+    CHIBI_PELVIS_X,
+    CHIBI_STANCE_X,
     STD_ANKLE,
     STD_ART_SIZE,
     STD_HIP,
@@ -214,6 +216,13 @@ def _rotate_about(
 def _wave_from(k: dict[str, float], part: str) -> Callable[[float], float]:
     base, amp, phase = k[f"{part}_base"], k[f"{part}_wave"], k[f"{part}_phase"]
     return lambda t: wave_offset(t, base, amp, phase)
+
+
+def _project_torso(painter: QPainter, pelvis_x: float, width: float) -> None:
+    """围绕髋部投影上身，不能把此变换传给锁定在地面上的脚。"""
+    if width != 1.0:
+        painter.translate(pelvis_x * (1.0 - width), 0.0)
+        painter.scale(width, 1.0)
 
 
 def compute_local_sprite_rect(
@@ -530,7 +539,8 @@ class PetStageRenderer:
         unit = rect.height() / art[1]
         local_rect = QRectF(0.0, 0.0, rect.width(), rect.height())
         painter.save()
-        painter.translate(rect.x(), rect.y())
+        # 尾巴使原画留白不对称，镜像轴取双脚站姿中点，配合步态换向时交换左右落点。
+        painter.translate(rect.center().x() - CHIBI_STANCE_X * unit, rect.y())
 
         def draw_leg(
             side: str,
@@ -548,7 +558,8 @@ class PetStageRenderer:
             # 沿腿轴向轻微伸缩，使单段短腿也能准确够到脚踝
             axis = math.degrees(math.atan2(hip[0] - ankle[0], ankle[1] - hip[1]))
             painter.save()
-            painter.translate(hip[0] * unit + k["body_tx"], hip[1] * unit + k["body_ty"])
+            inset = k["hip_inset"] if side == "l" else -k["hip_inset"]
+            painter.translate((hip[0] + inset) * unit + k["body_tx"], hip[1] * unit + k["body_ty"])
             painter.rotate(k[f"leg_{side}_rot"] + axis)
             painter.scale(1.0, k[f"leg_{side}_len"])
             painter.rotate(-axis)
@@ -558,6 +569,7 @@ class PetStageRenderer:
 
         def enter_torso() -> None:
             painter.save()
+            _project_torso(painter, CHIBI_PELVIS_X * unit + k["body_tx"], k["torso_width"])
             _rotate_about(painter, (266.0, 358.0), unit, k["body_rot"], k["body_tx"], k["body_ty"])
 
         def draw_arm(arm: Optional[QPixmap], shoulder: tuple[float, float], angle: float) -> None:
@@ -595,7 +607,7 @@ class PetStageRenderer:
         unit = rect.height() / art[1]
         local_rect = QRectF(0.0, 0.0, rect.width(), rect.height())
         painter.save()
-        painter.translate(rect.x(), rect.y())
+        painter.translate(rect.center().x() - STD_ANKLE[0] * unit, rect.y())
 
         def draw_leg(
             thigh: Optional[QPixmap],
@@ -620,6 +632,7 @@ class PetStageRenderer:
         def enter_torso() -> None:
             # 躯干绕腰部转动，前倾与刹车后仰时骨盆不脱节
             painter.save()
+            _project_torso(painter, STD_HIP[0] * unit + k["hip_tx"], k["torso_width"])
             _rotate_about(painter, (118.0, 500.0), unit, k["body_rot"], k["hip_tx"], k["body_ty"])
 
         def draw_arm(arm: Optional[QPixmap], side: str, shoulder_dx: float) -> None:

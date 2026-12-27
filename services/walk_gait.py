@@ -178,18 +178,45 @@ class FootPlanner:
             foot.swinging = False
             foot.homed = True
 
-    def begin(self, profile: GaitProfile) -> None:
-        """从并脚站姿起步：相位直接置于前侧脚离地瞬间，首帧即开始迈步。"""
+    def begin(self, profile: GaitProfile, *, turning: bool = False) -> None:
+        """起步时从并脚站姿迈出，折返时从上一步的实际落点接续。"""
         self.profile = profile
+        # 朝向反转后，左右图层互换，前进轴取反。保留原来的着地点，避免两脚瞬移到中间。
+        front, back = (-self.back.offset, -self.front.offset) if turning else (0.0, 0.0)
         self.plant_home()
-        self.phase = profile.duty
+        self.front.offset, self.back.offset = front, back
+        first = self.front if front <= back else self.back
+        self.phase = profile.duty - first.phase_offset
         for foot in (self.front, self.back):
             foot.homed = False
             foot.cycle = (self.phase + foot.phase_offset) % 1.0
-        self.front.swinging = True
+        first.swinging = True
+        first.lift_from = first.offset
 
     def poses(self) -> tuple[FootPose, FootPose]:
         return (self.front.pose(self.profile), self.back.pose(self.profile))
+
+    def switch_profile(self, profile: GaitProfile) -> None:
+        """切换画风时保留双脚支撑/摆动状态，并将进度和落点映射到新步态。"""
+        old = self.profile
+        if old is profile:
+            return
+        # 每半周期先双脚支撑，再由一只脚摆动。直接换 duty 会跳过抬脚阈值。
+        half = 0.5 if self.phase >= 0.5 else 0.0
+        u = self.phase - half
+        old_double, new_double = old.duty - 0.5, profile.duty - 0.5
+        if u < old_double:
+            self.phase = half + u * new_double / old_double
+        else:
+            progress = (u - old_double) / (1.0 - old.duty)
+            self.phase = half + new_double + progress * (1.0 - profile.duty)
+        ratio = profile.stride_px / old.stride_px
+        self.profile = profile
+        for foot in (self.front, self.back):
+            foot.cycle = (self.phase + foot.phase_offset) % 1.0
+            foot.offset *= ratio
+            foot.lift_from *= ratio
+            foot.target *= ratio
 
     def step(
         self,
@@ -234,10 +261,8 @@ class FootPlanner:
         foot.target -= travel
         if not foot.swinging:
             foot.offset -= travel
-            if stop_distance is None:
-                foot.homed = False
-            elif abs(foot.offset - stop_distance) < _HOME_TOLERANCE_PX:
-                foot.homed = True
+            # 收步中切换形象或缩放后，旧画风下的并脚判定可能已不再有效。
+            foot.homed = stop_distance is not None and abs(foot.offset - stop_distance) < _HOME_TOLERANCE_PX
             if prev_cycle < duty <= foot.cycle and not foot.homed:
                 foot.swinging = True
                 foot.lift_from = foot.offset
@@ -319,6 +344,7 @@ STD_KNEE: Point = (117.0, 686.0)
 STD_ANKLE: Point = (102.0, 893.0)
 _STD_THIGH_LEN = math.dist(STD_HIP, STD_KNEE)
 _STD_SHIN_LEN = math.dist(STD_KNEE, STD_ANKLE)
+_STD_MAX_REACH = _STD_THIGH_LEN + _STD_SHIN_LEN - 0.2
 _STD_THIGH_REST = math.degrees(math.atan2(STD_HIP[0] - STD_KNEE[0], STD_KNEE[1] - STD_HIP[1]))
 _STD_SHIN_REST = math.degrees(math.atan2(STD_KNEE[0] - STD_ANKLE[0], STD_ANKLE[1] - STD_KNEE[1]))
 _STD_FOOT = _FootShape(
@@ -331,6 +357,7 @@ _STD_FOOT = _FootShape(
 
 CHIBI_HIP_L: Point = (196.4, 462.9)
 CHIBI_HIP_R: Point = (287.0, 462.9)
+CHIBI_PELVIS_X = (CHIBI_HIP_L[0] + CHIBI_HIP_R[0]) * 0.5
 CHIBI_ANKLE_L: Point = (172.0, 581.0)
 CHIBI_ANKLE_R: Point = (340.0, 566.0)
 _CHIBI_FOOT_L = _FootShape(
@@ -352,17 +379,23 @@ _CHIBI_FOOT_R = _FootShape(
 # 站定时脚踝的横坐标：略微收向身体中线，贴合 3/4 视角
 _CHIBI_FLAT_L = 197.0
 _CHIBI_FLAT_R = 281.0
+CHIBI_STANCE_X = (_CHIBI_FLAT_L + _CHIBI_FLAT_R) * 0.5
+_CHIBI_MAX_LEG_STRETCH = 1.30
 
 
-def _solve_std_leg(foot: FootPose, hip: Point) -> tuple[float, float, float]:
-    """两段骨骼反解，返回 (大腿, 小腿, 鞋) 逐级相对转角。膝盖始终朝前弯。"""
+def _std_ankle_target(foot: FootPose) -> tuple[float, float, float]:
     pitch = _STD_FOOT_PITCH(foot.cycle) * foot.roll
-    ax, ay, foot_rot = _solve_ankle(
+    return _solve_ankle(
         _STD_FOOT, STD_ANKLE[0] - foot.offset * _STD_UNIT, pitch, foot.lift * _STD_UNIT
     )
+
+
+def _solve_std_leg(ankle: tuple[float, float, float], hip: Point) -> tuple[float, float, float]:
+    """两段骨骼反解，返回 (大腿, 小腿, 鞋) 逐级相对转角。膝盖始终朝前弯。"""
+    ax, ay, foot_rot = ankle
     dx, dy = ax - hip[0], ay - hip[1]
     dist = _clamp(
-        math.hypot(dx, dy), abs(_STD_THIGH_LEN - _STD_SHIN_LEN) + 1.0, _STD_THIGH_LEN + _STD_SHIN_LEN - 0.2
+        math.hypot(dx, dy), abs(_STD_THIGH_LEN - _STD_SHIN_LEN) + 1.0, _STD_MAX_REACH
     )
     toward = math.degrees(math.atan2(-dx, dy))
     cos_hip = (_STD_THIGH_LEN**2 + dist**2 - _STD_SHIN_LEN**2) / (2.0 * _STD_THIGH_LEN * dist)
@@ -384,8 +417,15 @@ def _solve_chibi_leg(
     )
     dx, dy = ax - hip[0] - hip_shift[0], ay - hip[1] - hip_shift[1]
     rx, ry = shape.ankle[0] - hip[0], shape.ankle[1] - hip[1]
+    # 快速连切画风和缩放时，旧落点可能超出新腿的可达范围。只收回横向距离，
+    # 同步修正踝点与鞋层，保持鞋底高度和接缝。
+    rest_length = math.hypot(rx, ry)
+    reach = rest_length * _CHIBI_MAX_LEG_STRETCH
+    if dx * dx + dy * dy > reach * reach:
+        dx = math.copysign(math.sqrt(max(0.0, reach * reach - dy * dy)), dx)
+        ax = hip[0] + hip_shift[0] + dx
     rot = math.degrees(math.atan2(-dx, dy) - math.atan2(-rx, ry))
-    return (rot, math.hypot(dx, dy) / math.hypot(rx, ry), ax, ay, foot_rot)
+    return (rot, math.hypot(dx, dy) / rest_length, ax, ay, foot_rot)
 
 
 def wave_offset(t: float, base: float, amp: float, phase: float, lag: float = 1.5) -> float:
@@ -404,6 +444,7 @@ def compute_std_walk_kinematics(
     feet: Optional[tuple[FootPose, FootPose]] = None,
     drag: float = 0.0,
     lean: float = 0.0,
+    torso_width: float = 1.0,
 ) -> dict[str, float]:
     """标准立绘单帧骨架。phase 为弧度；feet 缺省时用匀速闭式解；drag/lean 为惯性弹簧输出。"""
     b = _clamp(blend, 0.0, 1.0)
@@ -414,13 +455,20 @@ def compute_std_walk_kinematics(
     # 倒立摆质心：双脚支撑时最低、单脚过中点时最高；整体略沉以留出膝盖缓冲
     hip_ty = (1.75 + 1.20 * math.cos(2.0 * phase - 0.30)) * b
     hip_tx = 0.8 * math.sin(2.0 * phase - 0.4) * b
-    hip = (STD_HIP[0] + hip_tx * _STD_UNIT, STD_HIP[1] + hip_ty * _STD_UNIT)
-    f_hip, f_knee, f_ankle = _solve_std_leg(feet[0], hip)
-    b_hip, b_knee, b_ankle = _solve_std_leg(feet[1], hip)
+    front, back = _std_ankle_target(feet[0]), _std_ankle_target(feet[1])
+    hip_x = STD_HIP[0] + hip_tx * _STD_UNIT
+    # 大步刹车时踝点可能超出腿长。先压低骨盆再反解，避免截断腿长让支撑脚离地滑动。
+    for ax, ay, _ in (front, back):
+        vertical = math.sqrt(max(0.0, _STD_MAX_REACH**2 - (ax - hip_x) ** 2))
+        hip_ty = max(hip_ty, (ay - vertical - STD_HIP[1]) / _STD_UNIT)
+    hip = (hip_x, STD_HIP[1] + hip_ty * _STD_UNIT)
+    f_hip, f_knee, f_ankle = _solve_std_leg(front, hip)
+    b_hip, b_knee, b_ankle = _solve_std_leg(back, hip)
     # 对侧摆臂：前摆幅度大于后摆，袖口相对手臂再滞后一拍
     swing = math.cos(phase - 0.32)
     arm_amp = b * (0.55 + 0.45 * min(1.0, spd))
     return {
+        "torso_width": torso_width,
         "front_hip": f_hip, "front_knee": f_knee, "front_ankle": f_ankle,
         "back_hip": b_hip, "back_knee": b_knee, "back_ankle": b_ankle,
         "front_arm_rot": (2.0 - 17.0 * swing) * arm_amp - 6.0 * drag,
@@ -448,6 +496,7 @@ def compute_chibi_walk_kinematics(
     feet: Optional[tuple[FootPose, FootPose]] = None,
     drag: float = 0.0,
     lean: float = 0.0,
+    torso_width: float = 1.0,
 ) -> dict[str, float]:
     """Q 版单帧骨架：踝点反解双腿，躯干随支撑脚左右轻摆，呈现软萌的小碎步。"""
     b = _clamp(blend, 0.0, 1.0)
@@ -457,12 +506,19 @@ def compute_chibi_walk_kinematics(
         feet = (steady_foot(cyc, CHIBI_GAIT, b), steady_foot(cyc + 0.5, CHIBI_GAIT, b))
     body_ty = (1.1 + 1.9 * math.cos(2.0 * phase - 0.55)) * b
     body_tx = 0.7 * math.sin(2.0 * phase - 0.4) * b
-    shift = (body_tx * _CHIBI_UNIT, body_ty * _CHIBI_UNIT)
-    l_rot, l_len, lx, ly, lf = _solve_chibi_leg(feet[0], _CHIBI_FOOT_L, CHIBI_HIP_L, shift, _CHIBI_FLAT_L)
-    r_rot, r_len, rx, ry, rf = _solve_chibi_leg(feet[1], _CHIBI_FOOT_R, CHIBI_HIP_R, shift, _CHIBI_FLAT_R)
+    # 转身时左右髋点随躯干内收，踝点仍由原来的世界落点决定。
+    inset = (CHIBI_PELVIS_X - CHIBI_HIP_L[0]) * (1.0 - torso_width)
+    tx, ty = body_tx * _CHIBI_UNIT, body_ty * _CHIBI_UNIT
+    l_rot, l_len, lx, ly, lf = _solve_chibi_leg(
+        feet[0], _CHIBI_FOOT_L, CHIBI_HIP_L, (tx + inset, ty), _CHIBI_FLAT_L
+    )
+    r_rot, r_len, rx, ry, rf = _solve_chibi_leg(
+        feet[1], _CHIBI_FOOT_R, CHIBI_HIP_R, (tx - inset, ty), _CHIBI_FLAT_R
+    )
     swing = math.cos(phase - 0.30)
     arm_amp = b * (0.55 + 0.45 * min(1.0, spd))
     return {
+        "torso_width": torso_width, "hip_inset": inset,
         "leg_l_rot": l_rot, "leg_l_len": l_len, "ankle_l_x": lx, "ankle_l_y": ly, "foot_l_rot": lf,
         "leg_r_rot": r_rot, "leg_r_len": r_len, "ankle_r_x": rx, "ankle_r_y": ry, "foot_r_rot": rf,
         "arm_l_rot": (-3.0 - 20.0 * swing) * arm_amp - 8.0 * drag,
