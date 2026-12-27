@@ -652,6 +652,78 @@ class TestAntigravityChatCollector(unittest.TestCase):
 
 
 class TestSyncBubbleChatIsolation(unittest.TestCase):
+    def test_old_probe_cannot_overwrite_reconnected_collector(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from PySide6.QtWidgets import QApplication
+
+        from models.pet_settings import PetSettings
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = AntigravityChatSyncService((root,))
+            for name in ("old.db", "new.db"):
+                _create_db(root / name, [(0, 14, b"", _user(name))])
+            old = service.read_conversation(root / "old.db")
+            new = service.read_conversation(root / "new.db")
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=True, sound_enabled=False),
+                Mock(settings_path=root / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), GeminiChatService(),
+            )
+            pet._ag_sync_service = service
+            entered, resume = threading.Event(), threading.Event()
+            workers = []
+            watch = AntigravityChatCollector.watch
+
+            def delayed_watch(collector, conversation):
+                if conversation is old:
+                    workers.append(threading.current_thread())
+                    entered.set()
+                    resume.wait(timeout=5)
+                watch(collector, conversation)
+
+            try:
+                with (
+                    patch.object(service, "latest_conversation", side_effect=[old, new, new]),
+                    patch.object(AntigravityChatCollector, "watch", delayed_watch),
+                    patch.object(pet, "_start_ag_poll_thread"),
+                ):
+                    pet._probe_antigravity_sync_async()
+                    self.assertTrue(entered.wait(timeout=2))
+                    old_token = pet._ag_probe_cancel
+                    pet.set_antigravity_sync_enabled(False, silent=True)
+                    pet.set_antigravity_sync_enabled(True, silent=True)
+                    resume.set()
+                    workers[0].join(timeout=2)
+                    self.assertFalse(workers[0].is_alive())
+                    app.processEvents()
+                    self.assertEqual(pet._ag_current_source_id, "new")
+                    self.assertEqual(pet._ag_collector._source_id, "new")
+                    self.assertFalse(pet._ag_sync_state.has_changes_since(pet._ag_baseline))
+
+                    # 即使上一轮的回调已经在 Qt 队列中，它也不能清除新探测的标记。
+                    pet.stop_antigravity_sync(silent=True)
+                    pet._probe_antigravity_sync_async()
+                    new_token = pet._ag_probe_cancel
+                    pet._on_ag_silent_connect_ready(old_token, None)
+                    self.assertIs(pet._ag_probe_cancel, new_token)
+                    deadline = time.monotonic() + 2.0
+                    while not pet._ag_mirror_active and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.005)
+                    self.assertTrue(pet._ag_mirror_active)
+                    self.assertEqual(pet._ag_collector._source_id, "new")
+            finally:
+                resume.set()
+                pet.close()
+
     def test_long_sync_bubble_does_not_switch_to_chat_mode_after_closing_chat(self) -> None:
         from unittest.mock import Mock
 

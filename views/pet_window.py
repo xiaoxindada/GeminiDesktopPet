@@ -83,7 +83,7 @@ from models import (
 )
 from services.action_clip import ActionClip, analyze_pixmap_metrics
 from services.antigravity_chat_collector import AntigravityChatCollector, SyncEvent
-from services.antigravity_chat_sync_service import AntigravityChatSyncService
+from services.antigravity_chat_sync_service import AntigravityChatSyncService, SyncedConversation
 from services.app_logger import AppLogger
 from services.chat_history_service import ChatHistoryService
 from services.chat_sync_state import ChatSyncState
@@ -289,6 +289,25 @@ class _ChatModelsDiscoveryWorker(QThread):
             self.completed.emit(models, "", self._explicit)
         except Exception as exc:
             self.completed.emit([], str(exc), self._explicit)
+
+
+@dataclass(frozen=True)
+class _SyncBinding:
+    """每次连接独立建基线。只有界面线程接受本次结果后，采集器才能开始轮询。"""
+
+    conversation: SyncedConversation
+    state: ChatSyncState
+    collector: AntigravityChatCollector
+
+    @classmethod
+    def prepare(cls, service: AntigravityChatSyncService) -> Optional[_SyncBinding]:
+        conversation = service.latest_conversation()
+        if conversation is None or not conversation.messages:
+            return None
+        state = ChatSyncState()
+        collector = AntigravityChatCollector(service, state)
+        collector.watch(conversation)
+        return cls(conversation, state, collector)
 
 
 # 待机画面相对上次绘制的位移小于该值（物理像素）时肉眼不可见，不重绘
@@ -613,7 +632,7 @@ class PetWindow(QWidget):
     visual_bounds_changed = Signal()
     exit_requested = Signal()
     _clip_decoded_signal = Signal()
-    _ag_silent_connect_ready = Signal(object)
+    _ag_silent_connect_ready = Signal(object, object)
 
     def __init__(
         self,
@@ -673,7 +692,7 @@ class PetWindow(QWidget):
         self._ag_dbg_last = time.monotonic()
         self._ag_poll_stop = threading.Event()
         self._ag_poll_thread: Optional[threading.Thread] = None
-        self._ag_reconnect_inflight = False
+        self._ag_probe_cancel: Optional[threading.Event] = None
         self._ag_silent_connect_ready.connect(
             self._on_ag_silent_connect_ready, Qt.ConnectionType.QueuedConnection
         )
@@ -1572,6 +1591,7 @@ class PetWindow(QWidget):
         self._idle_speech_timer.stop()
         self._quota_double_click_timer.stop()
         self._ag_sync_timer.stop()
+        self._cancel_ag_probe()
         self._stop_ag_poll_thread()
         self._sprites.remove_clip_ready_listener(self._clip_decoded_signal.emit)
         for worker in list(self._active_chat_workers):
@@ -5745,6 +5765,7 @@ class PetWindow(QWidget):
             self.start_antigravity_sync(silent=silent)
             self._ag_next_retry_at = time.monotonic() + 10.0
         elif not enabled:
+            self._cancel_ag_probe()
             if self._ag_mirror_active or self._ag_sync_session_id is not None:
                 self.stop_antigravity_sync(silent=silent)
             self._ag_next_retry_at = 0.0
@@ -5757,15 +5778,15 @@ class PetWindow(QWidget):
         """在后台守护线程周期性执行会话库扫描与增量 SQLite 读取，彻底移出 GUI 主线程。"""
         if self._ag_poll_thread is not None and self._ag_poll_thread.is_alive():
             return
-        self._ag_poll_stop.clear()
+        # 旧轮询可能仍在等待 SQLite；重连不能唤醒旧线程，也不能让它写入新连接。
+        stop = self._ag_poll_stop = threading.Event()
+        collector = self._ag_collector
         interval_sec = max(0.05, float(_SYNC_POLL_MS) / 1000.0)
 
         def _loop() -> None:
-            while not self._ag_poll_stop.wait(interval_sec):
-                if not self._ag_mirror_active:
-                    continue
+            while not stop.wait(interval_sec):
                 try:
-                    self._ag_collector.poll()
+                    collector.poll()
                 except Exception as exc:
                     AppLogger.error("ChatSync", "反重力后台采集失败", exc)
 
@@ -5780,26 +5801,32 @@ class PetWindow(QWidget):
         self._ag_poll_stop.set()
         thread = self._ag_poll_thread
         self._ag_poll_thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        if self._closing_handled and thread is not None and thread.is_alive():
             thread.join(timeout=0.35)
+        # 断开时丢弃整组旧状态，避免在界面线程调用 reset() 等待采集锁。
+        self._ag_sync_state = ChatSyncState()
+        self._ag_collector = AntigravityChatCollector(self._ag_sync_service, self._ag_sync_state)
+
+    def _cancel_ag_probe(self) -> None:
+        if self._ag_probe_cancel is not None:
+            self._ag_probe_cancel.set()
+            self._ag_probe_cancel = None
 
     def _probe_antigravity_sync_async(self) -> None:
         """后台静默探测可用会话，避免未连接时每 10 秒在主线程全目录扫库造成掉帧。"""
-        if self._ag_reconnect_inflight or self._ag_mirror_active:
+        if self._ag_probe_cancel is not None or self._ag_mirror_active or self._closing_handled:
             return
-        self._ag_reconnect_inflight = True
+        cancel = self._ag_probe_cancel = threading.Event()
+        service = self._ag_sync_service
 
         def _worker() -> None:
-            conversation = None
             try:
-                conversation = self._ag_sync_service.latest_conversation()
-                if conversation is not None and conversation.messages and not self._ag_mirror_active:
-                    # 建基线要逐个探测会话库，一并在后台完成，连接瞬间不卡画面
-                    self._ag_collector.watch(conversation)
+                binding = _SyncBinding.prepare(service)
             except Exception as exc:
                 AppLogger.warn("ChatSync", f"后台探测反重力会话失败：{exc}")
-                conversation = None
-            self._ag_silent_connect_ready.emit(conversation)
+                binding = None
+            if not cancel.is_set():
+                self._ag_silent_connect_ready.emit(cancel, binding)
 
         threading.Thread(
             target=_worker,
@@ -5807,27 +5834,28 @@ class PetWindow(QWidget):
             daemon=True,
         ).start()
 
-    def _on_ag_silent_connect_ready(self, conversation: object) -> None:
-        self._ag_reconnect_inflight = False
+    def _on_ag_silent_connect_ready(
+        self, cancel: threading.Event, binding: Optional[_SyncBinding]
+    ) -> None:
+        # 结果可能已排进 Qt 事件队列后才发生关闭或重连，仍须核对本次探测的身份。
+        if cancel is not self._ag_probe_cancel:
+            return
+        self._ag_probe_cancel = None
         if (
             self._closing_handled
             or self._ag_mirror_active
             or not self._settings.chat_sync_enabled
-            or conversation is None
-            or not getattr(conversation, "messages", None)
+            or binding is None
         ):
-            if not self._ag_mirror_active and self._ag_collector.is_watching:
-                self._ag_collector.reset()
             return
-        self._bind_antigravity_conversation(conversation, silent=True)
+        self._bind_antigravity_conversation(binding, silent=True)
 
-    def _bind_antigravity_conversation(self, conversation, *, silent: bool) -> None:
+    def _bind_antigravity_conversation(self, binding: _SyncBinding, *, silent: bool) -> None:
+        conversation = binding.conversation
+        self._ag_sync_state = binding.state
+        self._ag_collector = binding.collector
         self._ag_mirror_active = True
         self._ag_current_source_id = conversation.source_id
-        # 播报未开启时采集器必为空闲；此刻已绑定说明后台探测线程刚建好基线，直接沿用
-        if not (silent and self._ag_collector.is_watching):
-            self._ag_collector.reset()
-            self._ag_collector.watch(conversation)
         self._ag_playback.clear()
         self._ag_last_shown = 0.0
         self._ag_last_replace = 0.0
@@ -5865,9 +5893,12 @@ class PetWindow(QWidget):
 
         silent=True 用于启动时恢复上次的开关，不弹开启提示、不盖掉问候气泡。
         """
+        self._cancel_ag_probe()
+        if self._ag_mirror_active or self._closing_handled:
+            return
         try:
-            conversation = self._ag_sync_service.latest_conversation()
-            if conversation is None or not conversation.messages:
+            binding = _SyncBinding.prepare(self._ag_sync_service)
+            if binding is None:
                 if not silent:
                     if self._is_chat_open:
                         self._chat_save_status.setText("等待可同步的 Antigravity 对话")
@@ -5875,11 +5906,10 @@ class PetWindow(QWidget):
                         self.show_bubble("等待可同步的 Antigravity 对话喵～", 3.5)
                     AppLogger.warn("ChatSync", "尚无可同步的反重力对话，稍后重试")
                 return
-            self._bind_antigravity_conversation(conversation, silent=silent)
+            self._bind_antigravity_conversation(binding, silent=silent)
         except Exception as exc:
             self._ag_mirror_active = False
             self._stop_ag_poll_thread()
-            self._ag_collector.reset()
             self._ag_playback.clear()
             self._ag_pending_replace = None
             self._clear_sync_pose_state(release_pose=True)
@@ -5895,12 +5925,12 @@ class PetWindow(QWidget):
 
     def stop_antigravity_sync(self, *, silent: bool = False) -> None:
         """停止运行中的播报，并移除内存中的同步会话。"""
+        self._cancel_ag_probe()
         self._sync_thinking_pinned = False
         self._sync_thinking_visible = False
         self._ag_mirror_active = False
         self._stop_ag_poll_thread()
         self._ag_current_source_id = ""
-        self._ag_collector.reset()
         self._ag_playback.clear()
         self._ag_baseline = {}
         self._ag_last_replace = 0.0
