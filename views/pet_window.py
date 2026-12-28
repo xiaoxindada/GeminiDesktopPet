@@ -128,6 +128,7 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _TOOL_WINDOW_STYLED_HWNDS: set[int] = set()
 _UI_FONT_FALLBACK_WARMED = False
+_CHAT_WELCOME = "想聊什么呀喵？输入文字或指令试试✦"
 _DEFAULT_BUBBLE_TEXT_QSS = (
     "color: #F6F3FF; font-size: 12.5px; padding: 1px 4px 2px 0px; background: transparent;"
 )
@@ -1517,7 +1518,11 @@ class PetWindow(QWidget):
             self._restore_or_init_position()
             self._sys_monitor.sample()  # prime baseline
 
-            if self._suppress_loaded_default_greeting:
+            # 先恢复位置，贴边启动时连同全身问候动作一起跳过。
+            if (
+                self._suppress_loaded_default_greeting
+                or self._settings.docked_side != DockSide.NONE
+            ):
                 self._suppress_loaded_default_greeting = False
             else:
                 now = datetime.now()
@@ -1555,6 +1560,7 @@ class PetWindow(QWidget):
             self._closing_handled
             or not self.isVisible()
             or self._override_pose != greet_state
+            or self._settings.docked_side != DockSide.NONE
             or self._is_chat_open
             or self._sync_bubble_active
             or self._is_forced_bubble_active
@@ -1632,7 +1638,6 @@ class PetWindow(QWidget):
             self._quota_double_click_timer.stop()
         if getattr(self, "_ui_ready", False):
             self._is_chat_open = False
-            self._is_forced_bubble_active = False
             self._ag_pending_replace = None
             self._clear_sync_pose_state(release_pose=True)
             self._sync_chat_controls()
@@ -1814,15 +1819,8 @@ class PetWindow(QWidget):
             self._speech_bubble_enabled_applied = bubble_enabled_now
             if bubble_enabled_now:
                 self._mark_pet_user_activity()
-        # 停止播报后的设置刷新也要保留正在倒计时的同步气泡。
-        if (
-            not self._settings.show_speech_bubble
-            and not self._is_chat_open
-            and not self._is_forced_bubble_active
-            and not self._ag_mirror_active
-            and not self._sync_bubble_active
-        ):
-            self._hide_speech_bubble()
+        if not self._default_bubbles_enabled():
+            self._hide_default_bubble()
 
         self._apply_win32_extended_styles()
         self._sprites.warm_render_cache(
@@ -2246,6 +2244,8 @@ class PetWindow(QWidget):
 
     def _relayout_stage_top(self, *, reveal_bubble: bool = False) -> None:
         was_visible = self._speech_bubble.isVisible()
+        if reveal_bubble and not self._is_chat_open:
+            reveal_bubble = CharacterLore.has_speech_text(self._bubble_text_lbl.text())
         if (reveal_bubble or was_visible) and not self._speech_bubble.is_resizing():
             min_sz = self._bubble_min_size()
             max_sz = self._bubble_max_size(
@@ -2447,28 +2447,18 @@ class PetWindow(QWidget):
         if self._is_sync_working_locked():
             return
 
-        force_wake = bool(custom_message and custom_message.strip())
         if self._settings.docked_side != DockSide.NONE:
             self._reanchor_docked_position()
-            dock_pose = (
-                PetState.EDGE_LEFT
-                if self._settings.docked_side == DockSide.LEFT
-                else PetState.EDGE_RIGHT
-            )
-            greet = CharacterLore.get_time_greeting_state(datetime.now())
-            self._set_temporary_pose(
-                dock_pose,
-                5.0,
-                custom_message or CharacterLore.pick_line_for_state(greet),
-                force_bubble=force_wake,
-            )
+            # 联动唤醒也只响应贴边动作，不强制弹出问候。
+            self._set_temporary_pose(self._resolve_resting_state(), 5.0)
         else:
             self._clamp_inside_nearest_work_area()
             greet = CharacterLore.get_time_greeting_state(datetime.now())
+            force_wake = CharacterLore.has_speech_text(custom_message)
             self._set_temporary_pose(
                 greet,
                 5.0,
-                custom_message or CharacterLore.pick_line_for_state(greet),
+                custom_message if force_wake else CharacterLore.pick_line_for_state(greet),
                 force_bubble=force_wake,
             )
 
@@ -2620,12 +2610,7 @@ class PetWindow(QWidget):
             if not self._is_sulk:
                 self._pending_sulk_after_pose = False
             self._override_until_utc = datetime.max.replace(tzinfo=timezone.utc)
-            if (
-                self._speech_bubble.isVisible()
-                and not self._is_chat_open
-                and not self._sync_bubble_active
-            ):
-                self._hide_speech_bubble()
+            self._hide_default_bubble()
             self._refresh_sprite_visual()
         elif (
             self._override_pose is not None
@@ -3464,7 +3449,7 @@ class PetWindow(QWidget):
         self._update_sprite_transforms()
         self._stage_canvas.update()
 
-        if bubble_message and bubble_message.strip():
+        if CharacterLore.has_speech_text(bubble_message):
             self.show_bubble(bubble_message, duration_sec, force=force_bubble)
 
     def _set_autonomous_pose(
@@ -3487,7 +3472,7 @@ class PetWindow(QWidget):
         self._update_sprite_transforms()
         self._stage_canvas.update()
 
-        if bubble_message and bubble_message.strip():
+        if CharacterLore.has_speech_text(bubble_message):
             self.show_bubble(bubble_message, duration_sec)
 
     # ==================== Quota Lookup Feedback ====================
@@ -3521,6 +3506,7 @@ class PetWindow(QWidget):
     def _can_trigger_idle_speech(self) -> bool:
         if (
             not self.isVisible()
+            or self._settings.docked_side != DockSide.NONE
             or self._settings.doze_mode
             or self._mouse_down
             or self._is_dragging
@@ -3538,7 +3524,6 @@ class PetWindow(QWidget):
             or self._is_forced_bubble_active
             or self._speech_bubble.isVisible()
             or self._context_menu.isVisible()
-            or (self._settings.docked_side != DockSide.NONE and self._is_hovering)
         ):
             return False
         return True
@@ -3554,20 +3539,17 @@ class PetWindow(QWidget):
 
     def _trigger_idle_speech(self) -> bool:
         """抽取随机台词并切换到匹配动作；仅开启默认气泡时弹出台词气泡。"""
+        if self._settings.docked_side != DockSide.NONE:
+            return False
         prof = self._idle_speech_profile()
-        docked = self._settings.docked_side
-        allow_running = (
-            self._settings.auto_walk
-            and not self._settings.anti_gravity_mode
-            and docked == DockSide.NONE
-        )
         line, pose = CharacterLore.pick_idle_speech(
-            docked_side=docked,
-            allow_running=allow_running,
+            allow_running=self._settings.auto_walk and not self._settings.anti_gravity_mode,
             allow_float=True,
             exclude_line=self._last_idle_speech_line,
             exclude_state=self._last_idle_speech_state,
         )
+        if not CharacterLore.has_speech_text(line):
+            return False
         now_mono = time.monotonic()
         self._last_idle_speech_line = line
         self._last_idle_speech_state = pose
@@ -3577,9 +3559,7 @@ class PetWindow(QWidget):
         )
         bubble_msg = line if self._settings.show_speech_bubble else None
 
-        if docked != DockSide.NONE:
-            self._set_temporary_pose(pose, prof.bubble_duration_sec, bubble_msg)
-        elif pose == PetState.RUNNING:
+        if pose == PetState.RUNNING:
             self._start_walking()
             if bubble_msg:
                 self.show_bubble(bubble_msg, prof.bubble_duration_sec)
@@ -3673,6 +3653,7 @@ class PetWindow(QWidget):
     def _monitor_timer_tick(self) -> None:
         if (
             not self._settings.system_monitor_enabled
+            or self._settings.docked_side != DockSide.NONE
             or self._settings.doze_mode
             or self._is_dragging
             or self._is_sulk
@@ -4665,7 +4646,7 @@ class PetWindow(QWidget):
                     if self._settings.docked_side == DockSide.LEFT
                     else PetState.EDGE_RIGHT
                 )
-                self._set_temporary_pose(edge_pose, 3.5, CharacterLore.pick_line("idle"))
+                self._set_temporary_pose(edge_pose, 3.5)
                 self._sound.play(PetSoundEffect.CHIME)
             else:
                 self._handle_body_poke(
@@ -4809,54 +4790,56 @@ class PetWindow(QWidget):
             and sprite_left <= area.left() + snap_margin
         ):
             self._settings.docked_side = DockSide.LEFT
-            if sync_working and self._override_is_sync:
-                self._override_pose = None
-                self._override_is_autonomous = False
-                self._override_is_sync = False
-                self._override_locked = False
-            self._transform_damper.reset_dock_slide()
-            self.move(area.left(), int(round(max(min_y, min(max_y, float(self.y()))))))
-            self._current_state = self._resolve_resting_state()
-            self._refresh_sprite_visual()
-            self._update_sprite_transforms()
-            self._update_dock_alignment()
-            self._stage_canvas.update()
-            self._sound.play(PetSoundEffect.CHIME)
-            return
-
-        if (
+            dock_x = area.left()
+        elif (
             self._settings.edge_dock_enabled
             and rvx >= 0.0
             and sprite_right >= area.right() + 1 - snap_margin
         ):
             self._settings.docked_side = DockSide.RIGHT
-            if sync_working and self._override_is_sync:
-                self._override_pose = None
-                self._override_is_autonomous = False
-                self._override_is_sync = False
-                self._override_locked = False
-            self._transform_damper.reset_dock_slide()
-            self.move(
-                area.right() + 1 - self.width(),
-                int(round(max(min_y, min(max_y, float(self.y()))))),
+            dock_x = area.right() + 1 - self.width()
+        else:
+            self._clamp_and_apply_gravity_after_release(
+                refresh_resting=refresh_resting,
+                release_vel=release_vel,
+                release_impulse=release_impulse,
             )
-            self._current_state = self._resolve_resting_state()
-            self._refresh_sprite_visual()
-            self._update_sprite_transforms()
-            self._update_dock_alignment()
-            self._stage_canvas.update()
-            self._sound.play(PetSoundEffect.CHIME)
             return
 
-        self._clamp_and_apply_gravity_after_release(
-            refresh_resting=refresh_resting,
-            release_vel=release_vel,
-            release_impulse=release_impulse,
-        )
+        # 移动窗口前收起普通台词，避免旧气泡跟着桌宠吸附到屏边。
+        self._hide_default_bubble()
+        if sync_working and self._override_is_sync:
+            self._override_pose = None
+            self._override_is_autonomous = False
+            self._override_is_sync = False
+            self._override_locked = False
+        self._transform_damper.reset_dock_slide()
+        self.move(dock_x, int(round(max(min_y, min(max_y, float(self.y()))))))
+        self._current_state = self._resolve_resting_state()
+        self._refresh_sprite_visual()
+        self._update_sprite_transforms()
+        self._update_dock_alignment()
+        self._stage_canvas.update()
+        self._sound.play(PetSoundEffect.CHIME)
 
     # ==================== Speech Bubble & Inline Gemini Chat ====================
 
+    def _default_bubbles_enabled(self) -> bool:
+        # 贴边只临时屏蔽默认气泡，菜单和配置始终保留用户的选择。
+        return self._settings.docked_side == DockSide.NONE and self._settings.show_speech_bubble
+
+    def _hide_default_bubble(self) -> None:
+        # 按正在显示的内容区分，停止同步后仍在倒计时的播报也要保留。
+        if (
+            self._speech_bubble.isVisible()
+            and not self._is_chat_open
+            and not self._sync_bubble_active
+            and not self._is_forced_bubble_active
+        ):
+            self._hide_speech_bubble()
+
     def _hide_speech_bubble(self) -> None:
+        self._is_forced_bubble_active = False
         was_idle_speech = self._idle_speech_bubble_active
         self._idle_speech_bubble_active = False
         if was_idle_speech:
@@ -5186,7 +5169,7 @@ class PetWindow(QWidget):
     def _show_chat_status_notice(
         self, notice_text: str, *, is_error: bool = False, force: bool = False
     ) -> None:
-        if not self._is_chat_open:
+        if not self._is_chat_open or not CharacterLore.has_speech_text(notice_text):
             return
         if not force and is_error and notice_text == self._last_chat_api_notice:
             return
@@ -5589,8 +5572,6 @@ class PetWindow(QWidget):
         self._archive_error = ""
         self._chat_readonly = record.get("source") == "antigravity"
         # 浏览历史时保留全部卡片，不沿用旧版只显示最近 60 行的限制。
-        if not record["messages"]:
-            self._bubble_text_lbl.setText("想聊什么呀喵？✦")
         self._render_chat_messages(record)
         self._update_chat_save_path()
         self._sync_chat_controls()
@@ -5635,22 +5616,13 @@ class PetWindow(QWidget):
             return
         self._ag_viewing_sync = False
         self._chat_readonly = False
-        path = self._chat_archive.session_path()
-        if path.is_file():
-            try:
-                record = self._chat_archive.load(self._chat_archive.session_id)
-                self._chat.restore_conversation(record["messages"])
-                self._render_chat_messages(record)
-            except (OSError, ValueError):
-                self._clear_chat_rows()
-                self._chat.reset_conversation()
-        else:
-            self._clear_chat_rows()
+        try:
+            record = self._chat_archive.load(self._chat_archive.session_id)
+            self._chat.restore_conversation(record["messages"])
+        except (OSError, ValueError):
+            record = {"messages": []}
             self._chat.reset_conversation()
-            if self._is_chat_open:
-                self._chat_messages_panel.setVisible(False)
-                self._bubble_text_lbl.setVisible(True)
-                self._bubble_text_lbl.setText("想聊什么呀喵？输入文字或指令试试✦")
+        self._render_chat_messages(record)
         self._chat_input.setText(self._ag_regular_draft)
         self._ag_regular_draft = ""
         self._update_chat_save_path()
@@ -5679,7 +5651,9 @@ class PetWindow(QWidget):
         self._chat_input.clear()
         self._chat_messages_panel.setVisible(False)
         self._set_bubble_text_style(_DEFAULT_BUBBLE_TEXT_QSS)
-        self._bubble_text_lbl.setText(notice)
+        self._bubble_text_lbl.setText(
+            notice if CharacterLore.has_speech_text(notice) else _CHAT_WELCOME
+        )
         self._bubble_text_lbl.setVisible(True)
         self._update_chat_save_path()
         self._refresh_chat_sessions()
@@ -6002,9 +5976,11 @@ class PetWindow(QWidget):
             if self._sync_bubble_active:
                 self._sync_waiting_for_reply = False
                 self._restart_sync_bubble_timeout()
-            self.show_bubble(
-                f"✦ 已切换到新的 Antigravity 对话：{status_data.get('title', '')}", 3.0
-            )
+            title = status_data.get("title")
+            notice = "✦ 已切换到新的 Antigravity 对话"
+            if CharacterLore.has_speech_text(title):
+                notice += f"：{title.strip()}"
+            self.show_bubble(notice, 3.0)
 
         if not isinstance(events_data, dict):
             return
@@ -6271,7 +6247,18 @@ class PetWindow(QWidget):
         return text
 
     def _show_sync_event(self, event: SyncEvent) -> None:
-        if not event.text.strip():
+        # 加上“你：”等前缀前检查原文。空的结束事件仍须释放工作态和上一条播报。
+        if not CharacterLore.has_speech_text(event.text):
+            if event.stopped or (
+                event.role == "assistant" and event.kind == "message" and not event.in_progress
+            ):
+                if self._sync_busy_active:
+                    self._update_sync_pose_for_event(event)
+                if not self._sync_busy_active:
+                    self._sync_thinking_pinned = False
+                    self._sync_waiting_for_reply = False
+            if self._sync_bubble_active and not self._bubble_timer.isActive():
+                self._restart_sync_bubble_timeout()
             return
         self._mark_pet_user_activity()
         message = self._sync_event_text(event)
@@ -6317,28 +6304,33 @@ class PetWindow(QWidget):
 
     def _render_chat_messages(self, record: dict) -> None:
         self._clear_chat_rows()
-        if self._is_chat_open:
-            self._chat_messages_panel.setVisible(bool(record["messages"]))
-            self._bubble_text_lbl.setVisible(not record["messages"])
         for message in record["messages"]:
-            sender = "你" if message["role"] == "user" else "Gemini 娘"
+            is_user = message["role"] == "user"
+            if not CharacterLore.has_speech_text(message["text"], allow_symbols=is_user):
+                continue
+            sender = "你" if is_user else "Gemini 娘"
             self._append_chat_turn(
                 role=message["role"], sender=sender, text=message["text"],
                 meta=f"{sender} · {message.get('time', '').replace('T', ' ')}",
             )
         if self._is_chat_open:
+            # 空档案和过滤后没有可见消息的旧档案均回到聊天欢迎页。
+            if not self._chat_message_rows:
+                self._chat_messages_panel.setVisible(False)
+                self._bubble_text_lbl.setVisible(True)
+                self._bubble_text_lbl.setText(_CHAT_WELCOME)
             self._relayout_stage_top()
 
     def show_bubble(self, message: str, duration_sec: float, force: bool = False) -> None:
-        if self._sync_thinking_pinned or (self._sync_bubble_active and not force):
+        if not CharacterLore.has_speech_text(message) or self._sync_thinking_pinned:
             return
-        if not force and not self._settings.show_speech_bubble and not self._is_chat_open:
+        if not force and (
+            self._is_chat_open or self._sync_bubble_active or not self._default_bubbles_enabled()
+        ):
             return
         if not self.isVisible():
             return
         if self._is_chat_open:
-            if not force:
-                return
             self._is_forced_bubble_active = True
             if self._chat_message_rows:
                 self._append_chat_turn(role="system", sender="", text=message)
@@ -6367,6 +6359,8 @@ class PetWindow(QWidget):
         from_sync: bool = False,
         preserve_scroll: bool = False,
     ) -> None:
+        if not CharacterLore.has_speech_text(message):
+            return
         self._idle_speech_bubble_active = False
         already_showing_sync = (
             from_sync and self._sync_bubble_active and self._speech_bubble.isVisible()
@@ -6415,7 +6409,6 @@ class PetWindow(QWidget):
             self._bubble_timer.start(_SYNC_BUBBLE_IDLE_MS)
 
     def _on_bubble_timeout(self) -> None:
-        self._is_forced_bubble_active = False
         if self._is_chat_open or self._speech_bubble.is_resizing():
             return
         if self._sync_bubble_active:
@@ -6480,6 +6473,8 @@ class PetWindow(QWidget):
         else:
             self._chat_messages_panel.setVisible(False)
             self._bubble_text_lbl.setVisible(True)
+            if not CharacterLore.has_speech_text(self._bubble_text_lbl.text()):
+                self._bubble_text_lbl.setText(_CHAT_WELCOME)
             if invalid_reason:
                 # 保留当前提示文字，普通欢迎文字不应继承错误提示的红色。
                 is_error_notice = self._bubble_text_lbl.text().startswith("⚠️ API Key 不可用")
@@ -6492,7 +6487,7 @@ class PetWindow(QWidget):
                 or self._bubble_text_lbl.text().startswith("⚠️ API Key 不可用")
             ):
                 self._set_bubble_text_style(_DEFAULT_BUBBLE_TEXT_QSS)
-                self._bubble_text_lbl.setText("想聊什么呀喵？输入文字或指令试试✦")
+                self._bubble_text_lbl.setText(_CHAT_WELCOME)
         self._speech_bubble.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self._speech_bubble.setVisible(True)
         self._sync_bubble_window_styles()
@@ -6511,10 +6506,9 @@ class PetWindow(QWidget):
         self._speech_bubble_enabled_applied = enabled_bool
         self._sync_context_menu_checks()
         if enabled_bool:
-            self.show_bubble("已开启宠物对话气泡，会自动陪你聊天喵✦", 4.0, force=True)
-        elif not self._is_chat_open and not self._ag_mirror_active and not self._sync_bubble_active:
-            self._sync_chat_controls()
-            self._hide_speech_bubble()
+            self.show_bubble("已开启宠物对话气泡，会自动陪你聊天喵✦", 4.0)
+        else:
+            self._hide_default_bubble()
             self._relayout_stage_top()
 
     def _on_menu_show_speech_bubble(self, checked: bool) -> None:
@@ -6527,7 +6521,6 @@ class PetWindow(QWidget):
         was_chat_open = self._is_chat_open
         was_sync_bubble = self._sync_bubble_active and not was_chat_open
         self._is_chat_open = False
-        self._is_forced_bubble_active = False
         self._sync_chat_controls()
         self._hide_speech_bubble()
         if was_sync_bubble and self._sync_busy_active:
@@ -6543,7 +6536,9 @@ class PetWindow(QWidget):
             self._chat_save_status.setText("Antigravity 实时同步中，输入已禁用喵")
             return
         text = self._chat_input.text().strip()
-        if not text or self._waiting_chat_workers:
+        if self._waiting_chat_workers or not CharacterLore.has_speech_text(
+            text, allow_symbols=True
+        ):
             return
         self._chat_input.clear()
         self._is_chat_open = True
@@ -6620,6 +6615,19 @@ class PetWindow(QWidget):
             self._waiting_chat_workers.discard(worker)
         else:
             self._waiting_chat_workers.clear()
+
+        # 空回复只结束原卡片的等待状态，不存档、不触发动作，也不在聊天关闭后弹窗。
+        if not CharacterLore.has_speech_text(reply.text):
+            if self._override_pose == PetState.THINKING and not self._waiting_chat_workers:
+                self._override_until_utc = datetime.now(timezone.utc)
+            if target_info is not None:
+                row, _, body_lbl = target_info[0]
+                if row in self._chat_message_rows:
+                    body_lbl.setText("没有收到文字回复，请重试。")
+            if self._is_chat_open:
+                self._sync_chat_controls()
+                self._relayout_stage_top()
+            return
 
         target_pose = reply.suggested_state or PetState.HAPPY
         if target_pose == PetState.FLOAT and not self._settings.anti_gravity_mode:

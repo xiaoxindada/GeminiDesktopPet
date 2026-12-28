@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import random
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
-import random
-from typing import Callable, Optional
-
+from typing import Callable, Optional, TypeGuard
 
 from models.character_profile import CharacterProfile
 from models.pet_settings import DockSide
@@ -44,7 +44,6 @@ DEFAULT_LINES: dict[str, list[str]] = {
     "idle": [
         "喵？",
         "（尾巴甩来甩去）",
-        "✦",
         "今天的星星也很亮喵～",
         "要摸摸猫耳吗喵？",
     ],
@@ -415,8 +414,25 @@ class CharacterLore:
         return _BUBBLE_ACTIVITY_MAP[target]
 
     @staticmethod
-    def create_default_profile() -> CharacterProfile:
-        lines = {k: list(v) for k, v in DEFAULT_LINES.items()}
+    def has_speech_text(text: object, *, allow_symbols: bool = False) -> TypeGuard[str]:
+        """台词至少含一个文字或数字，用户手动输入的聊天消息也允许纯表情和标点。"""
+        if not isinstance(text, str):
+            return False
+        # Unicode 字母、数字（L/N）覆盖中英文等文字，手动输入另允许标点和符号（P/S）。
+        categories = "LNPS" if allow_symbols else "LN"
+        # 韩文填充符和空白盲文也属于字母或符号，但没有可见字形。
+        return any(
+            ch not in "\u115f\u1160\u2800\u3164\uffa0" and unicodedata.category(ch)[0] in categories
+            for ch in text
+        )
+
+    @classmethod
+    def clean_lines(cls, lines: list[str]) -> list[str]:
+        return [line.strip() for line in lines if cls.has_speech_text(line)]
+
+    @classmethod
+    def create_default_profile(cls) -> CharacterProfile:
+        lines = {k: cls.clean_lines(v) for k, v in DEFAULT_LINES.items()}
         return CharacterProfile(
             name=CHARACTER_NAME,
             alias=ALIAS,
@@ -452,7 +468,7 @@ class CharacterLore:
             for raw_key, raw_vals in raw.lines.items():
                 if raw_key.lower() == "edge":
                     continue
-                clean = [s.strip() for s in raw_vals if isinstance(s, str) and s.strip()]
+                clean = cls.clean_lines(raw_vals)
                 if not clean:
                     continue
                 target_key = lower_key_map.get(raw_key.lower(), raw_key)
@@ -503,13 +519,14 @@ class CharacterLore:
         r = rng or random
         active = cls.get_active_profile()
         lower = category.lower()
+        # 当前档案可被就地编辑，抽取前再过滤，避免无效项占用一次互动。
         for k, arr in active.lines.items():
-            if k.lower() == lower and arr:
-                return r.choice(arr)
-        def_arr = DEFAULT_LINES.get(lower) or DEFAULT_LINES.get(category)
-        if def_arr:
-            return r.choice(def_arr)
-        return "喵～✦"
+            if k.lower() == lower:
+                lines = cls.clean_lines(arr)
+                if lines:
+                    return r.choice(lines)
+        defaults = cls.clean_lines(DEFAULT_LINES.get(lower, []))
+        return r.choice(defaults) if defaults else "喵～✦"
 
     @classmethod
     def pick_line_for_state(cls, state: PetState, rng: Optional[random.Random] = None) -> str:
@@ -593,15 +610,15 @@ class CharacterLore:
         active = cls.get_active_profile()
         lower_lines: dict[str, list[str]] = {}
         for raw_key, vals in active.lines.items():
-            clean = [s.strip() for s in vals if isinstance(s, str) and s.strip()]
+            clean = cls.clean_lines(vals)
             if clean:
                 lower_lines[raw_key.lower()] = clean
 
         greet_key = cls.get_time_greeting_state(now).to_sprite_key()
-        source_lines = lower_lines or DEFAULT_LINES
+        source_lines = lower_lines or cls.create_default_profile().lines
 
         if docked_side != DockSide.NONE:
-            # 贴边时保留常规无操作闲聊触发，但固定当前贴边立绘，不再使用已移除的 edge 偷看台词
+            # 指定贴边侧时只匹配对应立绘，是否触发闲聊由窗口决定。
             pose = (
                 PetState.EDGE_LEFT
                 if docked_side == DockSide.LEFT
@@ -609,7 +626,7 @@ class CharacterLore:
             )
             docked_buckets: list[tuple[str, int, list[str]]] = []
             for cat, weight in (("idle", 2), ("chatter", 2), (greet_key, 1)):
-                lines = source_lines.get(cat) or DEFAULT_LINES.get(cat)
+                lines = source_lines.get(cat) or cls.clean_lines(DEFAULT_LINES.get(cat, []))
                 if lines:
                     docked_buckets.append((cat, weight, list(lines)))
             if not docked_buckets:

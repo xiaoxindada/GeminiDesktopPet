@@ -1019,10 +1019,15 @@ class TestSyncBubbleChatIsolation(unittest.TestCase):
                 self.assertIsNone(pet._override_pose)
                 self.assertEqual(pet._visual_state, PetState.EDGE_LEFT)
                 # 贴边期间继续收到工作事件与帧刷新，仍保持贴边状态与同步气泡不被覆盖。
+                self.assertTrue(pet._sync_bubble_active and pet._speech_bubble.isVisible())
                 pet._show_sync_event(SyncEvent("system", "贴边中工具调用", "tool"))
+                pet.set_speech_bubble_enabled(False)
+                pet.set_speech_bubble_enabled(True)
+                pet._show_sync_event(SyncEvent("user", "✦", "message"))
                 pet._frame_timer_tick()
                 self.assertEqual(pet._settings.docked_side, DockSide.LEFT)
                 self.assertIsNone(pet._override_pose)
+                self.assertTrue(pet._sync_bubble_active and pet._speech_bubble.isVisible())
                 self.assertEqual(pet._bubble_text_lbl.text(), "⚙ 贴边中工具调用")
                 # 从侧边拖回桌面松手：恢复本轮固定工作动作。
                 pet._drag_start_global = QPointF(float(area.left() + 40), float(dock_y + 120))
@@ -1150,6 +1155,14 @@ class TestSyncBubbleChatIsolation(unittest.TestCase):
                 pet._apply_sync_working_snapshot(set(), completed=False, has_pending_events=False)
                 app.processEvents()
                 self.assertIsNone(pet._override_pose)
+                self.assertFalse(pet._is_sync_working_locked())
+                self.assertFalse(pet._sync_waiting_for_reply)
+                self.assertTrue(pet._bubble_timer.isActive())
+
+                # 流式结束包没有正文时保留有效内容，同时解除工作态和气泡常亮。
+                pet._show_sync_event(SyncEvent("assistant", "有效回复", "message", in_progress=True))
+                pet._show_sync_event(SyncEvent("assistant", "…", "message", replace=True))
+                self.assertEqual(pet._bubble_text_lbl.text(), "有效回复")
                 self.assertFalse(pet._is_sync_working_locked())
                 self.assertFalse(pet._sync_waiting_for_reply)
                 self.assertTrue(pet._bubble_timer.isActive())

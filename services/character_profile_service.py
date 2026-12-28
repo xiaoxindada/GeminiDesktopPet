@@ -80,7 +80,7 @@ class CharacterProfileService:
         if isinstance(raw_lines, dict):
             for k, v in raw_lines.items():
                 if isinstance(v, list):
-                    lines[str(k)] = [str(x) for x in v if x is not None]
+                    lines[str(k)] = CharacterLore.clean_lines(v)
 
         return CharacterProfile(
             name=get_str("name"),

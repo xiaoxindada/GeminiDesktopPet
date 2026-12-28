@@ -454,7 +454,7 @@ class CharacterEditorWindow(QWidget):
 
     @staticmethod
     def _parse_lines_box(box: QPlainTextEdit) -> list[str]:
-        return [s.strip() for s in box.toPlainText().splitlines() if s.strip()]
+        return CharacterLore.clean_lines(box.toPlainText().splitlines())
 
     def _refresh_standee_preview(self) -> None:
         default_img = os.path.join(
