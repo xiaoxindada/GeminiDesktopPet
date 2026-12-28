@@ -31,21 +31,25 @@ def test_character_lore_match_pose_and_pick_idle_speech() -> None:
             matched = CharacterLore.match_pose_for_line("chatter", line)
             assert matched == expected
 
+        assert "edge" not in DEFAULT_LINES
         rng = random.Random(42)
+        docked_pool = (
+            set(DEFAULT_LINES["idle"])
+            | set(DEFAULT_LINES["chatter"])
+            | set(DEFAULT_LINES[CharacterLore.get_time_greeting_state().to_sprite_key()])
+        )
         for side, expected_pose in (
-            (DockSide.LEFT, PetState.EDGE_LEFT_PEEK),
-            (DockSide.RIGHT, PetState.EDGE_RIGHT_PEEK),
+            (DockSide.LEFT, PetState.EDGE_LEFT),
+            (DockSide.RIGHT, PetState.EDGE_RIGHT),
         ):
             line, pose = CharacterLore.pick_idle_speech(docked_side=side, rng=rng)
-            assert line in DEFAULT_LINES["edge"]
+            assert line in docked_pool
             assert pose == expected_pose
 
         edge_states = {
             PetState.EDGE_LEFT,
-            PetState.EDGE_LEFT_PEEK,
             PetState.EDGE_LEFT_SLEEP,
             PetState.EDGE_RIGHT,
-            PetState.EDGE_RIGHT_PEEK,
             PetState.EDGE_RIGHT_SLEEP,
         }
         prev_line = None

@@ -1017,7 +1017,7 @@ class TestSyncBubbleChatIsolation(unittest.TestCase):
                 pet._finish_drag_release(time.monotonic())
                 self.assertEqual(pet._settings.docked_side, DockSide.LEFT)
                 self.assertIsNone(pet._override_pose)
-                self.assertIn(pet._visual_state, (PetState.EDGE_LEFT, PetState.EDGE_LEFT_PEEK))
+                self.assertEqual(pet._visual_state, PetState.EDGE_LEFT)
                 # 贴边期间继续收到工作事件与帧刷新，仍保持贴边状态与同步气泡不被覆盖。
                 pet._show_sync_event(SyncEvent("system", "贴边中工具调用", "tool"))
                 pet._frame_timer_tick()

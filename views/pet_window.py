@@ -1703,8 +1703,6 @@ class PetWindow(QWidget):
         self._hover_grace_timer.stop()
         self._is_hovering = True
         self._mark_pet_user_activity()
-        if self._settings.docked_side != DockSide.NONE and self._override_pose is None:
-            self._refresh_sprite_visual()
 
     def _schedule_hover_leave_check(self) -> None:
         # 延迟检查光标是否真正离开窗口与浮层区域
@@ -1731,7 +1729,6 @@ class PetWindow(QWidget):
         if not still_inside:
             self._is_hovering = False
             if self._settings.docked_side != DockSide.NONE and self._override_pose is None:
-                self._refresh_sprite_visual()
                 self._restart_ai_timer()
 
     # ==================== Settings & Layout Sync ====================
@@ -2454,14 +2451,15 @@ class PetWindow(QWidget):
         if self._settings.docked_side != DockSide.NONE:
             self._reanchor_docked_position()
             dock_pose = (
-                PetState.EDGE_LEFT_PEEK
+                PetState.EDGE_LEFT
                 if self._settings.docked_side == DockSide.LEFT
-                else PetState.EDGE_RIGHT_PEEK
+                else PetState.EDGE_RIGHT
             )
+            greet = CharacterLore.get_time_greeting_state(datetime.now())
             self._set_temporary_pose(
                 dock_pose,
                 5.0,
-                custom_message or CharacterLore.pick_line("edge"),
+                custom_message or CharacterLore.pick_line_for_state(greet),
                 force_bubble=force_wake,
             )
         else:
@@ -3252,10 +3250,8 @@ class PetWindow(QWidget):
             active = self._current_state
             if self._settings.docked_side == DockSide.NONE and active in (
                 PetState.EDGE_LEFT,
-                PetState.EDGE_LEFT_PEEK,
                 PetState.EDGE_LEFT_SLEEP,
                 PetState.EDGE_RIGHT,
-                PetState.EDGE_RIGHT_PEEK,
                 PetState.EDGE_RIGHT_SLEEP,
             ):
                 active = self._resolve_resting_state()
@@ -3371,9 +3367,9 @@ class PetWindow(QWidget):
                 DockSide.RIGHT: PetState.EDGE_RIGHT_SLEEP,
             }.get(self._settings.docked_side, PetState.SLEEPING)
         if self._settings.docked_side == DockSide.LEFT:
-            return PetState.EDGE_LEFT_PEEK if self._is_hovering else PetState.EDGE_LEFT
+            return PetState.EDGE_LEFT
         if self._settings.docked_side == DockSide.RIGHT:
-            return PetState.EDGE_RIGHT_PEEK if self._is_hovering else PetState.EDGE_RIGHT
+            return PetState.EDGE_RIGHT
         if self._settings.anti_gravity_mode:
             return PetState.FLOAT
 
@@ -3634,13 +3630,6 @@ class PetWindow(QWidget):
                 self._refresh_sprite_visual()
                 self._update_sprite_transforms()
                 self._stage_canvas.update()
-            if not self._is_hovering and random.random() < prof.edge_peek_prob:
-                peek = (
-                    PetState.EDGE_LEFT_PEEK
-                    if self._settings.docked_side == DockSide.LEFT
-                    else PetState.EDGE_RIGHT_PEEK
-                )
-                self._set_temporary_pose(peek, 3.2)
             return
 
         if self._is_walking:
@@ -4671,12 +4660,12 @@ class PetWindow(QWidget):
             if rel_y <= self._head_click_ratio() and self._settings.docked_side == DockSide.NONE:
                 self.trigger_pat()
             elif self._settings.docked_side != DockSide.NONE:
-                peek = (
-                    PetState.EDGE_LEFT_PEEK
+                edge_pose = (
+                    PetState.EDGE_LEFT
                     if self._settings.docked_side == DockSide.LEFT
-                    else PetState.EDGE_RIGHT_PEEK
+                    else PetState.EDGE_RIGHT
                 )
-                self._set_temporary_pose(peek, 3.5, CharacterLore.pick_line("edge"))
+                self._set_temporary_pose(edge_pose, 3.5, CharacterLore.pick_line("idle"))
                 self._sound.play(PetSoundEffect.CHIME)
             else:
                 self._handle_body_poke(
@@ -4827,15 +4816,11 @@ class PetWindow(QWidget):
                 self._override_locked = False
             self._transform_damper.reset_dock_slide()
             self.move(area.left(), int(round(max(min_y, min(max_y, float(self.y()))))))
-            self._current_state = (
-                self._resolve_resting_state() if self._settings.doze_mode else PetState.EDGE_LEFT_PEEK
-            )
+            self._current_state = self._resolve_resting_state()
             self._refresh_sprite_visual()
             self._update_sprite_transforms()
             self._update_dock_alignment()
             self._stage_canvas.update()
-            if not sync_working:
-                self.show_bubble(CharacterLore.pick_line("edge"), 3.5)
             self._sound.play(PetSoundEffect.CHIME)
             return
 
@@ -4855,15 +4840,11 @@ class PetWindow(QWidget):
                 area.right() + 1 - self.width(),
                 int(round(max(min_y, min(max_y, float(self.y()))))),
             )
-            self._current_state = (
-                self._resolve_resting_state() if self._settings.doze_mode else PetState.EDGE_RIGHT_PEEK
-            )
+            self._current_state = self._resolve_resting_state()
             self._refresh_sprite_visual()
             self._update_sprite_transforms()
             self._update_dock_alignment()
             self._stage_canvas.update()
-            if not sync_working:
-                self.show_bubble(CharacterLore.pick_line("edge"), 3.5)
             self._sound.play(PetSoundEffect.CHIME)
             return
 

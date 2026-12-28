@@ -209,11 +209,6 @@ DEFAULT_LINES: dict[str, list[str]] = {
         "好啦，原谅你喵～",
         "蹭蹭～",
     ],
-    "edge": [
-        "（贴在屏幕边边偷看你喵）",
-        "偷偷观察主人中…✦",
-        "喵？被发现了吗！",
-    ],
     "chatter": [
         "听说我的左眼是玫红色、右眼是琥珀金，这是异色瞳的魔法喵✦",
         "头上的四芒星发饰可是超强天线，能接收宇宙电波（大概）喵！",
@@ -292,7 +287,6 @@ class BubbleActivityPreset:
     ai_walk_prob: float = 0.36
     ai_quirk_prob: float = 0.26
     ai_float_prob: float = 0.10
-    edge_peek_prob: float = 0.35
 
 
 BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
@@ -307,7 +301,6 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.14,
         ai_quirk_prob=0.18,
         ai_float_prob=0.06,
-        edge_peek_prob=0.15,
     ),
     BubbleActivityPreset(
         "normal",
@@ -320,7 +313,6 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.36,
         ai_quirk_prob=0.26,
         ai_float_prob=0.10,
-        edge_peek_prob=0.35,
     ),
     BubbleActivityPreset(
         "lively",
@@ -333,7 +325,6 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.42,
         ai_quirk_prob=0.34,
         ai_float_prob=0.12,
-        edge_peek_prob=0.55,
     ),
 )
 _BUBBLE_ACTIVITY_MAP: dict[str, BubbleActivityPreset] = {
@@ -358,7 +349,6 @@ IDLE_EDITOR_LINE_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("asking", "歪头询问 · asking"),
     ("listening", "竖耳倾听 · listening"),
     ("running", "巡逻漫步 · running"),
-    ("edge", "屏幕边缘偷看 · edge"),
     ("greet_morning", "早安问候 · greet_morning"),
     ("greet_noon", "午间问候 · greet_noon"),
     ("greet_afternoon", "下午问候 · greet_afternoon"),
@@ -460,6 +450,8 @@ class CharacterLore:
         lower_key_map = {k.lower(): k for k in resolved_lines}
         if raw.lines:
             for raw_key, raw_vals in raw.lines.items():
+                if raw_key.lower() == "edge":
+                    continue
                 clean = [s.strip() for s in raw_vals if isinstance(s, str) and s.strip()]
                 if not clean:
                     continue
@@ -526,13 +518,12 @@ class CharacterLore:
         elif state in (PetState.SWAMPED_LEFT, PetState.SWAMPED_RIGHT):
             key = "swamped"
         elif state in (
+            PetState.IDLE,
+            PetState.IDLE2,
+            PetState.IDLE3,
             PetState.EDGE_LEFT,
-            PetState.EDGE_LEFT_PEEK,
             PetState.EDGE_RIGHT,
-            PetState.EDGE_RIGHT_PEEK,
         ):
-            key = "edge"
-        elif state in (PetState.IDLE, PetState.IDLE2, PetState.IDLE3):
             key = "idle"
         else:
             key = state.to_sprite_key()
@@ -548,11 +539,11 @@ class CharacterLore:
         exclude_state: Optional[PetState] = None,
         rng: Optional[random.Random] = None,
     ) -> PetState:
-        """根据台词分类与文本语义匹配对应的动作姿态（贴边态固定返回探头姿态）。"""
+        """根据台词分类与文本语义匹配对应的动作姿态（贴边态固定返回对应侧贴边姿态）。"""
         if docked_side == DockSide.LEFT:
-            return PetState.EDGE_LEFT_PEEK
+            return PetState.EDGE_LEFT
         if docked_side == DockSide.RIGHT:
-            return PetState.EDGE_RIGHT_PEEK
+            return PetState.EDGE_RIGHT
 
         cat = (category or "").strip().lower()
         if cat == "running":
@@ -560,7 +551,7 @@ class CharacterLore:
         direct = _IDLE_DIRECT_CATEGORY_MAP.get(cat)
         if direct is not None:
             return direct
-        if cat not in ("idle", "chatter", "edge"):
+        if cat not in ("idle", "chatter"):
             parsed = PetState.from_sprite_key(cat)
             if parsed is not None and not parsed.value.startswith("edge_"):
                 return parsed
@@ -606,15 +597,33 @@ class CharacterLore:
             if clean:
                 lower_lines[raw_key.lower()] = clean
 
+        greet_key = cls.get_time_greeting_state(now).to_sprite_key()
+        source_lines = lower_lines or DEFAULT_LINES
+
         if docked_side != DockSide.NONE:
+            # 贴边时保留常规无操作闲聊触发，但固定当前贴边立绘，不再使用已移除的 edge 偷看台词
             pose = (
-                PetState.EDGE_LEFT_PEEK
+                PetState.EDGE_LEFT
                 if docked_side == DockSide.LEFT
-                else PetState.EDGE_RIGHT_PEEK
+                else PetState.EDGE_RIGHT
             )
-            edge_lines = lower_lines.get("edge") or list(DEFAULT_LINES["edge"])
-            candidates = [ln for ln in edge_lines if ln != exclude_line] or edge_lines
-            return r.choice(candidates), pose
+            docked_buckets: list[tuple[str, int, list[str]]] = []
+            for cat, weight in (("idle", 2), ("chatter", 2), (greet_key, 1)):
+                lines = source_lines.get(cat) or DEFAULT_LINES.get(cat)
+                if lines:
+                    docked_buckets.append((cat, weight, list(lines)))
+            if not docked_buckets:
+                return "喵～✦", pose
+            filtered_docked = [
+                (cat, weight, [ln for ln in lines if ln != exclude_line])
+                for cat, weight, lines in docked_buckets
+            ]
+            filtered_docked = [(c, w, ls) for c, w, ls in filtered_docked if ls]
+            chosen_buckets = filtered_docked or docked_buckets
+            picked = r.choices(
+                chosen_buckets, weights=[w for _, w, _ in chosen_buckets], k=1
+            )[0]
+            return r.choice(picked[2]), pose
 
         weighted_categories: list[tuple[str, int]] = [
             ("idle", 2),
@@ -626,9 +635,8 @@ class CharacterLore:
             weighted_categories.append((cat, 1))
         if allow_running:
             weighted_categories.append(("running", 1))
-        weighted_categories.append((cls.get_time_greeting_state(now).to_sprite_key(), 1))
+        weighted_categories.append((greet_key, 1))
 
-        source_lines = lower_lines or DEFAULT_LINES
         raw_buckets: list[tuple[str, int, list[tuple[str, PetState]]]] = []
         for cat, weight in weighted_categories:
             lines = source_lines.get(cat)

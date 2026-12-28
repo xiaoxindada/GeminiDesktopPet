@@ -221,8 +221,6 @@ _SEMANTIC_FALLBACK_GROUPS: tuple[tuple[PetState, ...], ...] = (
     (PetState.SLEEPING, PetState.EDGE_LEFT_SLEEP, PetState.EDGE_RIGHT_SLEEP, PetState.TIRED, PetState.YAWN),
     (PetState.RUNNING, PetState.SEARCHING),
     (PetState.ANNOYED, PetState.PUFFED, PetState.REDHOT, PetState.SULK),
-    (PetState.EDGE_LEFT_PEEK, PetState.EDGE_LEFT),
-    (PetState.EDGE_RIGHT_PEEK, PetState.EDGE_RIGHT),
 )
 
 
@@ -534,9 +532,7 @@ class SpriteManager:
             "side",
             "back",
             "edge_left",
-            "edge_left_peek",
             "edge_right",
-            "edge_right_peek",
             "busy_left",
             "busy_right",
             "swamped_left",
@@ -860,12 +856,8 @@ class SpriteManager:
     def _standard_fallback_key(state: PetState) -> str:
         if state == PetState.EDGE_LEFT:
             return "edge_left"
-        if state == PetState.EDGE_LEFT_PEEK:
-            return "edge_left_peek"
         if state == PetState.EDGE_RIGHT:
             return "edge_right"
-        if state == PetState.EDGE_RIGHT_PEEK:
-            return "edge_right_peek"
         if state in (PetState.RUNNING, PetState.SEARCHING):
             return "side"
         if state in (PetState.SULK, PetState.BYE, PetState.TIRED):
