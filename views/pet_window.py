@@ -65,6 +65,7 @@ from PySide6.QtWidgets import (
 from models import (
     API_PROVIDER_AGENT_PLATFORM,
     API_PROVIDER_GEMINI_DEVELOPER,
+    COSTUME_OPTIONS,
     CharacterLore,
     CharacterProfile,
     DEFAULT_GEMINI_MODEL,
@@ -75,10 +76,13 @@ from models import (
     format_api_provider_label,
     format_model_display_name,
     format_thinking_level_label,
+    get_costume_option,
     get_supported_thinking_levels,
     normalize_api_provider,
+    normalize_costume_id,
     normalize_gemini_model,
     normalize_thinking_level,
+    resolve_active_costume_id,
     resolve_effective_thinking_level,
 )
 from services.action_clip import ActionClip, analyze_pixmap_metrics
@@ -102,7 +106,7 @@ from services.pet_physics import (
 from services.settings_service import SettingsService
 from services.shared_menu import MENU_SEPARATOR, populate_shared_menu
 from services.sound_service import PetSoundEffect, SoundService
-from services.sprite_manager import SpriteManager, WalkRigAssets
+from services.sprite_manager import CostumeAssets, SpriteManager, WalkRigAssets
 from services.stage_renderer import (
     PetStageRenderer,
     StageCrossfader,
@@ -154,6 +158,9 @@ _SYNC_DONE_POSE_DURATION_S = 4.5
 
 # 无操作随机台词：定时器检测周期（毫秒），具体间隔由当前角色档案的气泡活跃程度决定
 _IDLE_SPEECH_CHECK_MS = 1000
+_SPECIAL_PARTICLE_POSES = frozenset({
+    PetState.REDHOT, PetState.DIZZY, PetState.THINKING, PetState.FLOAT, PetState.SLEEPING,
+})
 
 # 打盹 Zzz 的落点比例（相对贴图内容矩形：横向从中心右偏、纵向从顶部下移）。
 # Q 版头部约占贴图高度 1/3、宽度 2/3，0.18H 正好停在头顶右侧发际（参考图效果）；
@@ -327,6 +334,8 @@ class _PaintedStage:
     sprite_rect: QRectF
     transform: TransformSnapshot
     bounds: QRectF
+    costume_id: str = "default"
+    has_particles: bool = False
 
 
 class _PetStageCanvas(QWidget):
@@ -647,6 +656,9 @@ class PetWindow(QWidget):
         super().__init__(None)
         self._settings = settings
         self._settings_service = settings_service
+        self._costume_override = normalize_costume_id(settings.costume_override)
+        self._costume_date = datetime.now().date()
+        self._costume_id = resolve_active_costume_id(self._costume_override, self._costume_date)
         # 设置窗口拖动缩放/透明度滑杆时的临时预览值，不写回配置
         self._preview_scale: Optional[float] = None
         self._preview_opacity: Optional[float] = None
@@ -743,6 +755,7 @@ class PetWindow(QWidget):
 
         # Sprite & behavioral state
         self._current_state = PetState.IDLE
+        self._visual_state = PetState.IDLE
         self._override_pose: Optional[PetState] = None
         # 区分自动闲置动作与交互临时动作：自动动作持续到下次决策直接衔接，不提前回落默认待机
         self._override_is_autonomous = False
@@ -1301,6 +1314,16 @@ class PetWindow(QWidget):
             action.triggered.connect(lambda _checked=False, m=mode: self._set_style_mode(m))
             self._style_actions[mode] = action
 
+        self._costume_actions: dict[str, QAction] = {}
+        costume_group = QActionGroup(self)
+        costume_group.setExclusive(True)
+        for option in COSTUME_OPTIONS:
+            action = QAction(option.label, self)
+            action.setCheckable(True)
+            action.setActionGroup(costume_group)
+            action.triggered.connect(lambda _checked=False, cid=option.id: self._set_costume(cid))
+            self._costume_actions[option.id] = action
+
         # 聊天模式入口：桌面右键与托盘共用同一个 QAction，避免两套菜单文案走样
         self._act_chat = self._new_menu_action(
             "💬 聊天模式 / 选模型对话",
@@ -1362,7 +1385,7 @@ class PetWindow(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(STARLIGHT_MENU_QSS)
         populate_shared_menu(menu, self.shared_menu_spec())
-        menu.aboutToShow.connect(self._sync_context_menu_checks)
+        menu.aboutToShow.connect(self.sync_shared_menu)
         self._context_menu = menu
         self._sync_context_menu_checks()
 
@@ -1394,6 +1417,7 @@ class PetWindow(QWidget):
             self._act_sync_chat,
             MENU_SEPARATOR,
             ("🎀 形象切换", list(self._style_actions.values())),
+            ("🎊 节日换装", list(self._costume_actions.values())),
             ("📏 缩放大小", list(self._scale_actions.values())),
             self._act_runtime_log,
             self._act_quota,
@@ -1412,6 +1436,7 @@ class PetWindow(QWidget):
 
     def sync_shared_menu(self) -> None:
         """托盘菜单弹出前也调用这里，保证与桌面菜单勾选一致。"""
+        self._refresh_costume()
         self._sync_context_menu_checks()
 
     def _build_timers(self) -> None:
@@ -1511,6 +1536,7 @@ class PetWindow(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._refresh_costume()
         if not self._first_shown:
             self._first_shown = True
             self.sync_character_profile(CharacterLore.get_active_profile())
@@ -1527,7 +1553,7 @@ class PetWindow(QWidget):
             else:
                 now = datetime.now()
                 greet_state = CharacterLore.get_time_greeting_state(now)
-                greet_line = CharacterLore.pick_line_for_state(greet_state)
+                greet_line = self._greeting_line(greet_state)
                 # 首帧立即展示问候动作，将首次气泡窗冷创建延后一拍以避免阻塞窗口弹出与起步帧
                 self._set_temporary_pose(greet_state, 5.5, None)
                 self._sound.play(PetSoundEffect.SPARKLE)
@@ -1829,6 +1855,7 @@ class PetWindow(QWidget):
             max(1.0, float(self.devicePixelRatioF())),
         )
         self._refresh_sprite_visual()
+        self._refresh_costume()
         self._sync_chat_controls()
         self._relayout_stage_top()
         self._stage_canvas.update()
@@ -2435,7 +2462,13 @@ class PetWindow(QWidget):
 
     # ==================== Public Greeting / Preview ====================
 
+    def _greeting_line(self, state: PetState) -> str:
+        if self._costume_override == "auto" and self._costume_id != "default":
+            return CharacterLore.pick_line(self._costume_id)
+        return CharacterLore.pick_line_for_state(state)
+
     def show_and_greet(self, custom_message: Optional[str] = None) -> None:
+        self._refresh_costume()
         self._mark_pet_user_activity()
         if not self._first_shown:
             self._suppress_loaded_default_greeting = True
@@ -2458,7 +2491,7 @@ class PetWindow(QWidget):
             self._set_temporary_pose(
                 greet,
                 5.0,
-                custom_message if force_wake else CharacterLore.pick_line_for_state(greet),
+                custom_message if force_wake else self._greeting_line(greet),
                 force_bubble=force_wake,
             )
 
@@ -2960,6 +2993,29 @@ class PetWindow(QWidget):
 
         # Zzz 属于打盹反馈，贴边时也要出现，独立于贴边分支之外
         dozing = self._is_sleeping or (self._is_dozing() and self._override_pose is None)
+        if (
+            self._costume_id != "default"
+            and self._settings.particles_enabled
+            and self._settings.docked_side == DockSide.NONE
+            and not dozing
+            and not self._settings.anti_gravity_mode
+            and (self._override_pose or self._visual_state) not in _SPECIAL_PARTICLE_POSES
+            and self._current_state != PetState.FLOAT
+            and random.random() < 1.4 * dt
+        ):
+            theme = get_costume_option(self._costume_id)
+            h = self._sprite_height_px()
+            # 从两侧生成，给面部留白。雪花和桂花从上方落下，星火从裙边升起。
+            side = random.choice((-1, 1))
+            x = self.width() * 0.5 + side * h * random.uniform(0.24, 0.51)
+            y = self.height() - h * random.uniform(0.76, 1.06) if theme.drift_y > 0 else (
+                self.height() - h * random.uniform(0.15, 0.65)
+            )
+            self._particle_system.spawn(
+                random.choice(theme.glyphs), random.choice(theme.palette), x, y,
+                random.uniform(-9.0, 9.0), theme.drift_y * random.uniform(0.8, 1.3),
+                random.uniform(1.6, 2.6), font_size=random.randint(9, 13),
+            )
         if dozing and random.random() < bubble_chance:
             zzz_x, zzz_y = self._doze_zzz_anchor()
             self._spawn_particle("Zzz", "#93C5FD", zzz_x, zzz_y, 12.0, -22.0, 1.8)
@@ -3015,14 +3071,26 @@ class PetWindow(QWidget):
             return self._active_clip.anchor_x_ratio(frame)
         return analyze_pixmap_metrics(frame).anchor_x_norm if frame is not None else 0.5
 
+    def _active_costume_assets(self) -> Optional[CostumeAssets]:
+        if self._costume_id == "default":
+            return None
+        # 缺图时的通用三视图没有对应姿态锚点，避免在背面、侧面或另一画风上错贴配饰。
+        if self._active_clip is not None:
+            style, _, key = self._active_clip.clip_id.partition(":")
+            if style != self._settings.style_mode.value.lower() or key in ("front", "side", "back"):
+                return None
+        return self._sprites.get_costume_assets(self._costume_id)
+
     def _head_crown_anchor(self, sprite_rect: QRectF) -> tuple[float, float, float]:
         """返回角色头顶中心与横向半轴，结合归一化重心适配 Q 版与标准立绘。"""
         frame = self._resolve_active_frame()
+        costume = self._active_costume_assets() if self._visual_state == PetState.DIZZY else None
         return PetStageRenderer.head_crown_anchor(
             sprite_rect,
             self._settings.style_mode,
-            getattr(self, "_visual_state", None),
+            self._visual_state,
             self._active_anchor_x(frame),
+            costumed=costume is not None and costume.headwear is not None,
         )
 
     def _paint_stage(self, painter: QPainter) -> None:
@@ -3070,8 +3138,13 @@ class PetWindow(QWidget):
         pivot_x, pivot_y = PetStageRenderer.pivot_for_rect(
             sprite_rect, self._settings.docked_side, anchor_x
         )
+        costume = self._active_costume_assets()
+        has_headwear = costume is not None and costume.headwear is not None
+        has_full_hat = bool(
+            costume is not None and (costume.headwear_back is not None or self._costume_id == "fest_christmas")
+        )
         show_dizzy_halo = (
-            getattr(self, "_visual_state", None) == PetState.DIZZY
+            self._visual_state == PetState.DIZZY
             and self._settings.particles_enabled
             and self._settings.docked_side == DockSide.NONE
         )
@@ -3085,8 +3158,10 @@ class PetWindow(QWidget):
                 anim_time=self._anim_time,
                 scale=self._effective_scale(),
                 style_mode=self._settings.style_mode,
-                visual_state=getattr(self, "_visual_state", None),
+                visual_state=self._visual_state,
                 anchor_x_norm=anchor_x,
+                costumed=has_headwear,
+                full_hat=has_full_hat,
                 front_layer=False,
             )
 
@@ -3106,6 +3181,9 @@ class PetWindow(QWidget):
             anchor_x_norm=anchor_x,
             is_dragging=self._is_dragging,
             elapsed_sec=self._clip_elapsed_sec,
+            visual_state=self._visual_state,
+            costume_id=self._costume_id,
+            costume_assets=costume,
         )
         self._last_render_slot = current_slot
 
@@ -3131,15 +3209,18 @@ class PetWindow(QWidget):
                 anim_time=self._anim_time,
                 scale=self._effective_scale(),
                 style_mode=self._settings.style_mode,
-                visual_state=getattr(self, "_visual_state", None),
+                visual_state=self._visual_state,
                 anchor_x_norm=anchor_x,
+                costumed=has_headwear,
+                full_hat=has_full_hat,
                 front_layer=True,
             )
 
         PetStageRenderer.paint_particles(painter, self._particle_system.particles)
         self._painted_stage = (
             None
-            if outgoing is not None or show_dizzy_halo or self._particle_system.particles
+            if outgoing is not None or show_dizzy_halo
+            or (self._particle_system.particles and self._costume_id == "default")
             else self._describe_stage(frame, sprite_rect)
         )
 
@@ -3149,7 +3230,25 @@ class PetWindow(QWidget):
             sprite_rect, self._settings.docked_side, self._active_anchor_x(frame)
         )
         transform = self._final_transform
-        bounds = stage_content_bounds(sprite_rect, pivot, transform, uses_rig=uses_rig)
+        costume = self._active_costume_assets()
+        walk_kinematics = (
+            self._motion_engine.std_kinematics
+            if self._use_std_walk_rig
+            else self._motion_engine.chibi_kinematics
+            if self._use_chibi_walk_rig
+            else None
+        )
+        bounds = stage_content_bounds(
+            sprite_rect, pivot, transform, uses_rig=uses_rig, costume_id=self._costume_id,
+            style_mode=self._settings.style_mode, docked_side=self._settings.docked_side,
+            visual_state=self._visual_state,
+            walk_kinematics=walk_kinematics,
+            full_hat=bool(costume is not None and costume.headwear_back is not None),
+        )
+        if self._costume_id != "default":
+            # 长驻节日微光不必触发整窗重绘。包括旋转文字框绕 (8, 8) 的安全半径。
+            for pt in self._particle_system.particles:
+                bounds = bounds.united(QRectF(pt.x - 40, pt.y - 40, 96, 96))
         # 并入点击底色所占范围（含 6px 外扩）
         for rect in (sprite_rect, sprite_rect.translated(transform.trans_x, transform.trans_y)):
             bounds = bounds.united(rect.adjusted(-7.0, -7.0, 7.0, 7.0))
@@ -3160,6 +3259,8 @@ class PetWindow(QWidget):
             sprite_rect=sprite_rect,
             transform=transform,
             bounds=bounds,
+            costume_id=self._costume_id,
+            has_particles=bool(self._particle_system.particles),
         )
 
     def _refresh_stage(self, *, immediate: bool) -> None:
@@ -3168,9 +3269,9 @@ class PetWindow(QWidget):
         canvas = self._stage_canvas
         if (
             painted is None
-            or self._particle_system.particles
+            or (self._particle_system.particles and self._costume_id == "default")
             or self._crossfader.outgoing is not None
-            or getattr(self, "_visual_state", None) == PetState.DIZZY
+            or self._visual_state == PetState.DIZZY
         ):
             canvas.repaint() if immediate else canvas.update()
             return
@@ -3189,6 +3290,8 @@ class PetWindow(QWidget):
     def _stage_looks_same(self, before: _PaintedStage, after: _PaintedStage) -> bool:
         if (
             after.uses_rig
+            or before.costume_id != after.costume_id
+            or before.has_particles or after.has_particles
             or before.slot_key != after.slot_key
             or before.frame_key != after.frame_key
             or before.sprite_rect != after.sprite_rect
@@ -3305,6 +3408,10 @@ class PetWindow(QWidget):
         # 骨架只用于无动态素材时的实际移动；其余状态统一经 ActionClip 渲染并按几何兼容性决定是否短时淡化。
         clip = self._sprites.get_clip(active, style)
         slot_key = clip.clip_id if clip is not None else f"state:{style.value}:{active.value}"
+        # 语义回退（如摸头缺图时显示开心）应使用实际立绘的锚点和手部遮挡。
+        if clip is not None:
+            key = slot_key.rsplit(":", 1)[-1]
+            self._visual_state = PetState.IDLE if key == "standee" else PetState.from_sprite_key(key) or active
         if clip is not self._active_clip:
             self._clip_elapsed_sec = 0.0
         self._active_slot_key = slot_key
@@ -3529,6 +3636,9 @@ class PetWindow(QWidget):
         return True
 
     def _idle_speech_timer_tick(self) -> None:
+        # 复用低频计时器，打盹、贴边或关闭闲聊时也能跨日换装。
+        if self._costume_override == "auto" and self._costume_date != datetime.now().date():
+            self._refresh_costume()
         if not self._can_trigger_idle_speech():
             return
         now_mono = time.monotonic()
@@ -3543,6 +3653,7 @@ class PetWindow(QWidget):
             return False
         prof = self._idle_speech_profile()
         line, pose = CharacterLore.pick_idle_speech(
+            costume_id=self._costume_id,
             allow_running=self._settings.auto_walk and not self._settings.anti_gravity_mode,
             allow_float=True,
             exclude_line=self._last_idle_speech_line,
@@ -6843,7 +6954,68 @@ class PetWindow(QWidget):
                 action.setChecked(mode == current_style)
             finally:
                 action.blockSignals(False)
+        for cid, action in self._costume_actions.items():
+            action.setChecked(cid == self._costume_override)
+        auto_label = get_costume_option("auto").label
+        if self._costume_override == "auto" and self._costume_id != "default":
+            auto_label = f"自动（当前：{get_costume_option(self._costume_id).label}）"
+        self._costume_actions["auto"].setText(auto_label)
         self._sync_scale_actions()
+
+    def _set_costume(self, costume_id: str) -> None:
+        choice = normalize_costume_id(costume_id)
+        if choice == self._costume_override:
+            self._refresh_costume()
+            return
+        self._settings.costume_override = choice
+        try:
+            self._settings_service.save(self._settings)
+        except OSError as exc:
+            # QAction 在触发回调前已勾选新项，写入失败时同时恢复两处菜单。
+            self._settings.costume_override = self._costume_override
+            self._sync_context_menu_checks()
+            AppLogger.error("PetWindow", "保存节日装扮失败", exc)
+            self.show_bubble("装扮保存失败，已保留原来的选择喵～", 4.2)
+            return
+        self._refresh_costume()
+        self.settings_synced.emit()
+
+    def _refresh_costume(self) -> None:
+        choice = normalize_costume_id(self._settings.costume_override)
+        today = datetime.now().date()
+        manual = choice != self._costume_override
+        if not manual and today == self._costume_date:
+            return
+        self._costume_date = today
+        self._costume_override = choice
+        active = resolve_active_costume_id(choice, today)
+        if not manual and active == self._costume_id:
+            return
+        self._costume_id = active
+        # 只替换外观，清掉带旧装扮的离场快照，不重置动作、步态或打盹计时。
+        self._crossfader.clear()
+        self._last_render_slot = None
+        self._painted_stage = None
+        self._sync_context_menu_checks()
+        self._stage_canvas.update()
+        # 隐藏或打盹期间也更新装扮，但不要在午夜播放音效、覆盖正在展示的消息。
+        quiet = self._is_sleeping or self._settings.doze_mode or self._speech_bubble.isVisible()
+        if not self.isVisible() or (not manual and quiet):
+            return
+        theme = get_costume_option(active)
+        self._sound.play(PetSoundEffect.SPARKLE)
+        if self._settings.particles_enabled:
+            rect = self._get_local_sprite_rect()
+            self._particle_system.spawn_star_burst(
+                rect.center().x(), rect.top() + 0.26 * rect.height(), 10, theme.palette
+            )
+        if active != "default":
+            message = CharacterLore.pick_line(active)
+        elif choice == "auto":
+            message = "节日到了就自动换装，今天先穿日常装喵～"
+        else:
+            message = "换回最熟悉的日常装啦喵～"
+        self.show_bubble(message, 4.2)
 
     def _set_runtime_log_enabled(self, enabled: bool) -> None:
         self._settings.enable_runtime_log = enabled

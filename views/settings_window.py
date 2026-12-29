@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from models.app_version import AppVersion
-from models.character_lore import BUBBLE_ACTIVITY_OPTIONS, CharacterLore
+from models.character_lore import BUBBLE_ACTIVITY_OPTIONS, COSTUME_OPTIONS, CharacterLore, get_costume_option
 from models.pet_settings import (
     AGENT_PLATFORM_API_VERSION_OPTIONS,
     AGENT_PLATFORM_LOCATION_PRESETS,
@@ -76,6 +76,7 @@ from models.pet_settings import (
     normalize_agent_platform_api_version,
     normalize_agent_platform_location,
     normalize_api_provider,
+    normalize_costume_id,
     normalize_gemini_model,
     normalize_thinking_level,
     parse_agent_platform_json_config,
@@ -798,6 +799,8 @@ class SettingsWindow(QWidget):
              lambda: self._on_off(self._settings.system_monitor_enabled)),
             (self._PAGE_APPEARANCE, "形象版本", "Q 版或标准立绘", "外观形象",
              lambda: "Q 版猫娘" if self._settings.style_mode == PetStyleMode.CHIBI else "标准立绘"),
+            (self._PAGE_APPEARANCE, "节日装扮", "自动换装或手动选择春节、元宵、端午、七夕、中秋、圣诞", "外观形象",
+             lambda: get_costume_option(self._settings.costume_override).label),
             (self._PAGE_APPEARANCE, "人物缩放", "桌宠显示大小", "外观形象",
              lambda: f"{self._settings.scale:.2f}x"),
             (self._PAGE_APPEARANCE, "透明度", "整体不透明度", "外观形象",
@@ -925,7 +928,7 @@ class SettingsWindow(QWidget):
     # ---- 外观形象 ----
 
     def _build_appearance_page(self) -> QWidget:
-        scroll, layout = self._new_page("外观形象", "角色版本、显示尺寸与整体透明度。")
+        scroll, layout = self._new_page("外观形象", "角色版本、节日装扮、显示尺寸与整体透明度。")
 
         card = _Card(layout, "角色形象")
         self._style_combo = QComboBox()
@@ -934,6 +937,13 @@ class SettingsWindow(QWidget):
         self._style_combo.addItem("标准立绘形象 (Standard · 比例还原)", PetStyleMode.STANDARD)
         self._style_combo.currentIndexChanged.connect(self._on_any_changed)
         card.add_row(self._style_combo, "形象版本", "Q 版更软萌，标准立绘更接近原画比例")
+
+        self._costume_combo = QComboBox()
+        self._costume_combo.setFixedWidth(250)
+        for option in COSTUME_OPTIONS:
+            self._costume_combo.addItem(option.label, option.id)
+        self._costume_combo.currentIndexChanged.connect(self._on_any_changed)
+        card.add_row(self._costume_combo, "节日装扮", "自动随节日换装，或一直佩戴喜欢的装扮")
 
         self._scale_slider = QSlider(Qt.Orientation.Horizontal)
         self._scale_slider.setRange(60, 180)
@@ -1536,6 +1546,11 @@ class SettingsWindow(QWidget):
                 self._style_combo.setCurrentIndex,
                 0 if s.style_mode == PetStyleMode.CHIBI else 1,
             ),
+            (
+                "costume_override",
+                self._costume_combo.setCurrentIndex,
+                self._costume_combo.findData(normalize_costume_id(s.costume_override)),
+            ),
             ("scale", self._scale_slider.setValue, int(round(s.scale * 100))),
             ("show_speech_bubble", self._chk_bubble.setChecked, s.show_speech_bubble),
             ("bubble_activity", self._set_activity_combo, self._current_bubble_activity()),
@@ -1679,6 +1694,7 @@ class SettingsWindow(QWidget):
         s = self._settings
         # QComboBox 会把 str 枚举数据转成普通 str，需解析回 PetStyleMode 才能正常序列化保存
         s.style_mode = PetStyleMode.parse(self._style_combo.currentData())
+        s.costume_override = normalize_costume_id(self._costume_combo.currentData())
         s.scale = max(0.6, min(1.8, self._scale_slider.value() / 100.0))
         s.opacity = max(0.4, min(1.0, self._opacity_slider.value() / 100.0))
 

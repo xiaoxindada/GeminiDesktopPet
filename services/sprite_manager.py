@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import os
 import threading
 from typing import Any, Callable, Optional
@@ -12,6 +12,7 @@ from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QImage, QPainter, QPixmap
 
 from models.app_version import get_bundled_resource_dir
+from models.character_lore import COSTUME_OPTIONS
 from models.pet_settings import PetStyleMode
 from models.pet_state import PetState
 from services.action_clip import (
@@ -152,6 +153,26 @@ def draw_pixmap_smooth(
 
 
 @dataclass(frozen=True)
+class CostumeAssets:
+    """静态配饰与两种步行骨架的同画布配饰层，缺件时独立降级。"""
+
+    headwear: Optional[QPixmap] = None
+    upper_outfit: Optional[QPixmap] = None
+    waist_skirt: Optional[QPixmap] = None
+    walk_chibi: Optional[QPixmap] = None
+    walk_std: Optional[QPixmap] = None
+    headwear_back: Optional[QPixmap] = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not any(pm is not None and not pm.isNull() for pm in vars(self).values())
+
+
+_EMPTY_COSTUME = CostumeAssets()
+_COSTUME_IDS = frozenset(opt.id for opt in COSTUME_OPTIONS if opt.id.startswith("fest_"))
+
+
+@dataclass(frozen=True)
 class WalkRigAssets:
     chibi_body: Optional[QPixmap] = None
     chibi_arm_l: Optional[QPixmap] = None
@@ -240,6 +261,7 @@ class SpriteManager:
         self._standard_cache: dict[str, QPixmap] = {}
         self._fallback: Optional[QPixmap] = None
         self._standard_fallback: Optional[QPixmap] = None
+        self._costumes: dict[str, CostumeAssets] = {}
         self.walk_rig = WalkRigAssets()
 
         # 动作片段（ActionClip）与动态 WebP 有界 LRU 缓存
@@ -283,6 +305,7 @@ class SpriteManager:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=0.35)
         self._clip_ready_callbacks.clear()
+        self._costumes.clear()
         self._anim_cache.dispose()
 
     def warm_render_cache(
@@ -514,7 +537,22 @@ class SpriteManager:
         )
         self._preload_thread.start()
 
+    def get_costume_assets(self, costume_id: str) -> CostumeAssets:
+        if not isinstance(costume_id, str) or costume_id not in _COSTUME_IDS:
+            return _EMPTY_COSTUME
+        if costume_id not in self._costumes:
+            root = os.path.join(self._assets_root, "Costumes", costume_id)
+            parts = {}
+            for part in fields(CostumeAssets):
+                image = self._load_pixmap(os.path.join(root, f"{part.name}.png"))
+                # 缺失、无法解码或不透明的替换图都跳过，防止整块底色盖住立绘。
+                if image is not None and image.hasAlphaChannel():
+                    parts[part.name] = image
+            self._costumes[costume_id] = CostumeAssets(**parts)
+        return self._costumes[costume_id]
+
     def preload_all(self) -> None:
+        self._costumes.clear()
         self._load_manifests()
 
         self._fallback = self._load_pixmap(os.path.join(self._sprites_dir, "idle.png"))
@@ -836,9 +874,11 @@ class SpriteManager:
             return None
 
         fallback_key = self._standard_fallback_key(state)
-        pix = self._standard_cache.get(fallback_key) or self._standard_fallback
+        pix = self._standard_cache.get(fallback_key)
         if pix is not None:
             return self._wrap_standard_named_clip(fallback_key, pix)
+        if self._standard_fallback is not None:
+            return self._wrap_standard_named_clip("standee", self._standard_fallback)
         return None
 
     def _wrap_standard_named_clip(self, key: str, pixmap: QPixmap) -> ActionClip:

@@ -82,6 +82,14 @@ THINKING_LEVEL_OPTIONS: tuple[tuple[str, str], ...] = (
 THINKING_LEVEL_LABELS: dict[str, str] = dict(THINKING_LEVEL_OPTIONS)
 
 
+def normalize_costume_id(raw: object) -> str:
+    # 设定库也依赖本模块的枚举，延迟读取选项以共用同一份白名单。
+    from models.character_lore import COSTUME_OPTIONS
+
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    return value if any(option.id == value for option in COSTUME_OPTIONS) else "auto"
+
+
 def normalize_api_provider(provider: str | None) -> str:
     """规范化 API 渠道标识，仅在官方 Gemini API 与 Agent Platform API 间切换。"""
     cleaned = (provider or "").strip().lower()
@@ -362,3 +370,4 @@ class PetSettings:
     skipped_update_version: str = ""
 
     enable_runtime_log: bool = False
+    costume_override: str = "auto"

@@ -5,11 +5,11 @@ from __future__ import annotations
 import random
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Callable, Optional, TypeGuard
 
 from models.character_profile import CharacterProfile
-from models.pet_settings import DockSide
+from models.pet_settings import DockSide, normalize_costume_id
 from models.pet_state import PetState
 
 CHARACTER_NAME = "Gemini 娘"
@@ -37,6 +37,12 @@ DEFAULT_AI_SYSTEM_PROMPT = (
 )
 
 DEFAULT_LINES: dict[str, list[str]] = {
+    "fest_spring": ["小醒狮来拜年啦！愿你岁岁平安，福气满满喵～", "听，金铃一响，好运就到家啦喵！"],
+    "fest_lantern": ["花灯亮起来啦，祝你元宵团圆喵～", "猜个灯谜吧，哪颗汤圆长着猫耳朵呀？"],
+    "fest_dragonboat": ["送你一缕艾草香，端午安康喵！", "五彩绳系好啦，平安要跟着你一整年喵～"],
+    "fest_qixi": ["喜鹊搭好桥啦，七夕的星光分你一半喵✦", "隔着一条银河，也能听见我的呼噜声吗？"],
+    "fest_midautumn": ["桂花香，月儿圆，中秋快乐喵～", "月饼咬出个小月牙，剩下半个月亮给你喵！"],
+    "fest_christmas": ["叮叮当，圣诞快乐！你的礼物藏在铃铛后面喵～", "嘘，雪花落在猫耳朵上啦，好凉呀！"],
     "greeting": [
         "喵～Gemini 上线！✦",
         "双子娘待命中，今天要一起探索什么呀喵？",
@@ -257,6 +263,168 @@ _LINE_POSE_KEYWORDS: tuple[tuple[tuple[str, ...], PetState], ...] = (
     (("尾巴",), PetState.IDLE3),
 )
 
+# 1901-2100 年公历与农历换算年表：
+# year: (闰月在全年中的顺序（含闰月，从 1 起，无则 0）, 30day_month_bitmask, spring_festival_year, month, day)
+_LUNAR_YEAR_DATA: dict[int, tuple[int, int, int, int, int]] = {
+    1901: (0, 1874, 1901, 2, 19), 1902: (0, 3749, 1902, 2, 8), 1903: (6, 5706, 1903, 1, 29),
+    1904: (0, 1611, 1904, 2, 16), 1905: (0, 2715, 1905, 2, 4), 1906: (5, 5462, 1906, 1, 25),
+    1907: (0, 1386, 1907, 2, 13), 1908: (0, 2905, 1908, 2, 2), 1909: (3, 5970, 1909, 1, 22),
+    1910: (0, 1874, 1910, 2, 10), 1911: (7, 6949, 1911, 1, 30), 1912: (0, 2853, 1912, 2, 18),
+    1913: (0, 2635, 1913, 2, 6), 1914: (6, 5291, 1914, 1, 26), 1915: (0, 685, 1915, 2, 14),
+    1916: (0, 1387, 1916, 2, 3), 1917: (3, 2921, 1917, 1, 23), 1918: (0, 3497, 1918, 2, 11),
+    1919: (8, 7570, 1919, 2, 1), 1920: (0, 3730, 1920, 2, 20), 1921: (0, 3365, 1921, 2, 8),
+    1922: (6, 6733, 1922, 1, 28), 1923: (0, 2646, 1923, 2, 16), 1924: (0, 694, 1924, 2, 5),
+    1925: (5, 5557, 1925, 1, 24), 1926: (0, 1748, 1926, 2, 13), 1927: (0, 3753, 1927, 2, 2),
+    1928: (3, 7826, 1928, 1, 23), 1929: (0, 3730, 1929, 2, 10), 1930: (7, 3366, 1930, 1, 30),
+    1931: (0, 1323, 1931, 2, 17), 1932: (0, 2647, 1932, 2, 6), 1933: (6, 4790, 1933, 1, 26),
+    1934: (0, 2906, 1934, 2, 14), 1935: (0, 1748, 1935, 2, 4), 1936: (4, 3785, 1936, 1, 24),
+    1937: (0, 1865, 1937, 2, 11), 1938: (8, 5779, 1938, 1, 31), 1939: (0, 2707, 1939, 2, 19),
+    1940: (0, 1323, 1940, 2, 8), 1941: (7, 2651, 1941, 1, 27), 1942: (0, 2733, 1942, 2, 15),
+    1943: (0, 1386, 1943, 2, 5), 1944: (5, 6997, 1944, 1, 25), 1945: (0, 2980, 1945, 2, 13),
+    1946: (0, 2889, 1946, 2, 2), 1947: (3, 6803, 1947, 1, 22), 1948: (0, 2709, 1948, 2, 10),
+    1949: (8, 5421, 1949, 1, 29), 1950: (0, 1334, 1950, 2, 17), 1951: (0, 2733, 1951, 2, 6),
+    1952: (6, 5546, 1952, 1, 27), 1953: (0, 1458, 1953, 2, 14), 1954: (0, 3493, 1954, 2, 3),
+    1955: (4, 7498, 1955, 1, 24), 1956: (0, 3402, 1956, 2, 12), 1957: (9, 2709, 1957, 1, 31),
+    1958: (0, 2711, 1958, 2, 18), 1959: (0, 1366, 1959, 2, 8), 1960: (7, 2741, 1960, 1, 28),
+    1961: (0, 2773, 1961, 2, 15), 1962: (0, 1746, 1962, 2, 5), 1963: (5, 3749, 1963, 1, 25),
+    1964: (0, 3749, 1964, 2, 13), 1965: (0, 1610, 1965, 2, 2), 1966: (4, 3223, 1966, 1, 21),
+    1967: (0, 2715, 1967, 2, 9), 1968: (8, 5466, 1968, 1, 30), 1969: (0, 1386, 1969, 2, 17),
+    1970: (0, 2921, 1970, 2, 6), 1971: (6, 5970, 1971, 1, 27), 1972: (0, 2898, 1972, 2, 15),
+    1973: (0, 2853, 1973, 2, 3), 1974: (5, 5707, 1974, 1, 23), 1975: (0, 2635, 1975, 2, 11),
+    1976: (9, 5291, 1976, 1, 31), 1977: (0, 685, 1977, 2, 18), 1978: (0, 1389, 1978, 2, 7),
+    1979: (7, 2921, 1979, 1, 28), 1980: (0, 3497, 1980, 2, 16), 1981: (0, 3474, 1981, 2, 5),
+    1982: (5, 7461, 1982, 1, 25), 1983: (0, 3365, 1983, 2, 13), 1984: (11, 6733, 1984, 2, 2),
+    1985: (0, 2646, 1985, 2, 20), 1986: (0, 694, 1986, 2, 9), 1987: (7, 1461, 1987, 1, 29),
+    1988: (0, 1749, 1988, 2, 17), 1989: (0, 3753, 1989, 2, 6), 1990: (6, 7826, 1990, 1, 27),
+    1991: (0, 3730, 1991, 2, 15), 1992: (0, 3366, 1992, 2, 4), 1993: (4, 2646, 1993, 1, 23),
+    1994: (0, 2647, 1994, 2, 10), 1995: (9, 5334, 1995, 1, 31), 1996: (0, 858, 1996, 2, 19),
+    1997: (0, 1749, 1997, 2, 7), 1998: (6, 5833, 1998, 1, 28), 1999: (0, 1865, 1999, 2, 16),
+    2000: (0, 1683, 2000, 2, 5), 2001: (5, 5419, 2001, 1, 24), 2002: (0, 1323, 2002, 2, 12),
+    2003: (0, 2651, 2003, 2, 1), 2004: (3, 5466, 2004, 1, 22), 2005: (0, 1386, 2005, 2, 9),
+    2006: (8, 6997, 2006, 1, 29), 2007: (0, 2980, 2007, 2, 18), 2008: (0, 2889, 2008, 2, 7),
+    2009: (6, 6803, 2009, 1, 26), 2010: (0, 2709, 2010, 2, 14), 2011: (0, 1325, 2011, 2, 3),
+    2012: (5, 2733, 2012, 1, 23), 2013: (0, 2741, 2013, 2, 10), 2014: (10, 5546, 2014, 1, 31),
+    2015: (0, 1490, 2015, 2, 19), 2016: (0, 3493, 2016, 2, 8), 2017: (7, 7498, 2017, 1, 28),
+    2018: (0, 3402, 2018, 2, 16), 2019: (0, 3221, 2019, 2, 5), 2020: (5, 5422, 2020, 1, 25),
+    2021: (0, 1366, 2021, 2, 12), 2022: (0, 2741, 2022, 2, 1), 2023: (3, 5554, 2023, 1, 22),
+    2024: (0, 1746, 2024, 2, 10), 2025: (7, 3749, 2025, 1, 29), 2026: (0, 1829, 2026, 2, 17),
+    2027: (0, 1611, 2027, 2, 6), 2028: (6, 3223, 2028, 1, 26), 2029: (0, 3243, 2029, 2, 13),
+    2030: (0, 1370, 2030, 2, 3), 2031: (4, 2774, 2031, 1, 23), 2032: (0, 2921, 2032, 2, 11),
+    2033: (12, 5970, 2033, 1, 31), 2034: (0, 2898, 2034, 2, 19), 2035: (0, 2853, 2035, 2, 8),
+    2036: (7, 6731, 2036, 1, 28), 2037: (0, 2635, 2037, 2, 15), 2038: (0, 1195, 2038, 2, 4),
+    2039: (6, 1371, 2039, 1, 24), 2040: (0, 1453, 2040, 2, 12), 2041: (0, 2922, 2041, 2, 1),
+    2042: (3, 6994, 2042, 1, 22), 2043: (0, 3474, 2043, 2, 10), 2044: (8, 7461, 2044, 1, 30),
+    2045: (0, 3365, 2045, 2, 17), 2046: (0, 2645, 2046, 2, 6), 2047: (6, 5293, 2047, 1, 26),
+    2048: (0, 1206, 2048, 2, 14), 2049: (0, 1461, 2049, 2, 2), 2050: (4, 3498, 2050, 1, 23),
+    2051: (0, 3785, 2051, 2, 11), 2052: (9, 7826, 2052, 2, 1), 2053: (0, 3730, 2053, 2, 19),
+    2054: (0, 3366, 2054, 2, 8), 2055: (7, 2646, 2055, 1, 28), 2056: (0, 2647, 2056, 2, 15),
+    2057: (0, 1238, 2057, 2, 4), 2058: (5, 1749, 2058, 1, 24), 2059: (0, 1877, 2059, 2, 12),
+    2060: (0, 1865, 2060, 2, 2), 2061: (4, 3731, 2061, 1, 21), 2062: (0, 1683, 2062, 2, 9),
+    2063: (8, 5419, 2063, 1, 29), 2064: (0, 1323, 2064, 2, 17), 2065: (0, 2651, 2065, 2, 5),
+    2066: (6, 5466, 2066, 1, 26), 2067: (0, 1386, 2067, 2, 14), 2068: (0, 2917, 2068, 2, 3),
+    2069: (5, 5962, 2069, 1, 23), 2070: (0, 2890, 2070, 2, 11), 2071: (9, 6805, 2071, 1, 31),
+    2072: (0, 2709, 2072, 2, 19), 2073: (0, 1325, 2073, 2, 7), 2074: (7, 2733, 2074, 1, 27),
+    2075: (0, 2741, 2075, 2, 15), 2076: (0, 1450, 2076, 2, 5), 2077: (5, 2981, 2077, 1, 24),
+    2078: (0, 3493, 2078, 2, 12), 2079: (0, 3402, 2079, 2, 2), 2080: (4, 7317, 2080, 1, 22),
+    2081: (0, 3222, 2081, 2, 9), 2082: (8, 6478, 2082, 1, 29), 2083: (0, 1366, 2083, 2, 17),
+    2084: (0, 2741, 2084, 2, 6), 2085: (6, 5554, 2085, 1, 26), 2086: (0, 1746, 2086, 2, 14),
+    2087: (0, 3749, 2087, 2, 3), 2088: (5, 3658, 2088, 1, 24), 2089: (0, 1611, 2089, 2, 10),
+    2090: (9, 3223, 2090, 1, 30), 2091: (0, 1195, 2091, 2, 18), 2092: (0, 1371, 2092, 2, 7),
+    2093: (7, 2774, 2093, 1, 27), 2094: (0, 2922, 2094, 2, 15), 2095: (0, 1874, 2095, 2, 5),
+    2096: (5, 5925, 2096, 1, 25), 2097: (0, 2853, 2097, 2, 12), 2098: (0, 2699, 2098, 2, 1),
+    2099: (3, 5275, 2099, 1, 21), 2100: (0, 1195, 2100, 2, 9),
+}
+
+
+def _solar_to_lunar(target: date) -> Optional[tuple[int, int, int, bool]]:
+    """将公历日期转换为 (农历年, 农历月1-12, 农历日1-30, 是否闰月)，超出 1901-2100 返回 None。"""
+    lunar_year = target.year
+    info = _LUNAR_YEAR_DATA.get(lunar_year)
+    if info is None:
+        return None
+
+    cny = date(info[2], info[3], info[4])
+    if target < cny:
+        lunar_year -= 1
+        info = _LUNAR_YEAR_DATA.get(lunar_year)
+        if info is None:
+            return None
+        cny = date(info[2], info[3], info[4])
+
+    leap_month, mask, _, _, _ = info
+    months_count = 13 if leap_month > 0 else 12
+    offset = (target - cny).days
+    if offset < 0:
+        return None
+
+    for raw_month in range(1, months_count + 1):
+        days_in_month = 30 if (mask & (1 << (raw_month - 1))) else 29
+        if offset < days_in_month:
+            is_leap = leap_month > 0 and raw_month == leap_month
+            month = raw_month - 1 if (leap_month > 0 and raw_month >= leap_month) else raw_month
+            return lunar_year, month, offset + 1, is_leap
+        offset -= days_in_month
+
+    return None
+
+
+@dataclass(frozen=True)
+class CostumeOption:
+    id: str
+    label: str
+    glyphs: str = ""
+    palette: tuple[str, ...] = ()
+    drift_y: float = -18.0
+
+
+COSTUME_OPTIONS = (
+    CostumeOption("auto", "自动（日常 + 节日感应）"),
+    CostumeOption("default", "原版日常（无装扮）"),
+    CostumeOption("fest_spring", "瑞狮迎春 · 春节", "✦✧✿福", ("#FF5248", "#FFBD42", "#FFE695")),
+    CostumeOption("fest_lantern", "花灯星夜 · 元宵", "✦✧⋆❀", ("#FF935D", "#FFD275", "#FFF1B6")),
+    CostumeOption("fest_dragonboat", "艾香龙舟 · 端午", "✦✧◈✿", ("#3CD9AA", "#B6F672", "#FFD978"), -12),
+    CostumeOption("fest_qixi", "鹊桥星河 · 七夕", "✦✧♡⋆", ("#FF96CE", "#C3A4FF", "#FFE1A2"), -9),
+    CostumeOption("fest_midautumn", "玉兔揽月 · 中秋", "✿✦✧☾", ("#FFB446", "#FFE58C", "#FFF3C8"), 15),
+    CostumeOption("fest_christmas", "圣夜雪铃 · 圣诞", "❄❅✦✧", ("#8EDCFF", "#D7F6FF", "#FFFFFF"), 26),
+)
+_COSTUMES = {option.id: option for option in COSTUME_OPTIONS}
+
+
+def get_costume_option(costume_id: str) -> CostumeOption:
+    return _COSTUMES[normalize_costume_id(costume_id)]
+
+
+def detect_festival_costume(now: Optional[date] = None) -> Optional[str]:
+    today = now.date() if isinstance(now, datetime) else now or date.today()
+    if today.month == 12 and 24 <= today.day <= 26:
+        return "fest_christmas"
+    # 腊月可能只有二十九天，直接与当年春节的公历日期比较。
+    info = _LUNAR_YEAR_DATA.get(today.year)
+    if info and (date(*info[2:]) - today).days == 1:
+        return "fest_spring"
+    lunar = _solar_to_lunar(today)
+    if lunar is None or lunar[3]:
+        return None
+    _, month, day, _ = lunar
+    for m, first, last, costume_id in (
+        (1, 1, 7, "fest_spring"),
+        (1, 14, 16, "fest_lantern"),
+        (5, 4, 6, "fest_dragonboat"),
+        (7, 6, 8, "fest_qixi"),
+        (8, 14, 16, "fest_midautumn"),
+    ):
+        if month == m and first <= day <= last:
+            return costume_id
+    return None
+
+
+def resolve_active_costume_id(costume_override: str, now: Optional[date] = None) -> str:
+    choice = normalize_costume_id(costume_override)
+    if choice == "auto":
+        return detect_festival_costume(now) or "default"
+    return choice
+
+
 @dataclass(frozen=True)
 class CharacterPreset:
     id: str
@@ -384,6 +552,10 @@ AI_TONE_OPTIONS: tuple[AiTonePreset, ...] = (
 
 class CharacterLore:
     """管理当前生效的角色档案、预设、台词抽取及时段状态计算。"""
+
+    get_costume_option = staticmethod(get_costume_option)
+    detect_festival_costume = staticmethod(detect_festival_costume)
+    resolve_active_costume_id = staticmethod(resolve_active_costume_id)
 
     _active_profile: CharacterProfile = None  # type: ignore[assignment]
 
@@ -598,6 +770,7 @@ class CharacterLore:
         cls,
         *,
         docked_side: DockSide = DockSide.NONE,
+        costume_id: str = "default",
         allow_running: bool = False,
         allow_float: bool = True,
         exclude_line: Optional[str] = None,
@@ -653,6 +826,9 @@ class CharacterLore:
         if allow_running:
             weighted_categories.append(("running", 1))
         weighted_categories.append((greet_key, 1))
+        if costume_id in _COSTUMES and _COSTUMES[costume_id].glyphs:
+            weighted_categories.append((costume_id, 3))
+            source_lines.setdefault(costume_id, DEFAULT_LINES[costume_id])
 
         raw_buckets: list[tuple[str, int, list[tuple[str, PetState]]]] = []
         for cat, weight in weighted_categories:

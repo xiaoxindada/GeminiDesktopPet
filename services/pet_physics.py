@@ -1561,8 +1561,10 @@ class ParticleSystem:
         vx: float,
         vy: float,
         max_life: float,
+        *,
+        font_size: Optional[int] = None,
     ) -> None:
-        if len(self.particles) > self._max_particles:
+        if len(self.particles) >= self._max_particles:
             return
         self.particles.append(
             StageParticle(
@@ -1575,14 +1577,16 @@ class ParticleSystem:
                 life=0.0,
                 max_life=max(0.05, float(max_life)),
                 spin=(random.random() - 0.5) * 90.0,
-                font_size=13 if glyph == "Zzz" else 16,
+                font_size=font_size or (13 if glyph == "Zzz" else 16),
             )
         )
 
-    def spawn_star_burst(self, center_x: float, center_y: float, count: int) -> None:
+    def spawn_star_burst(
+        self, center_x: float, center_y: float, count: int, palette: tuple[str, ...] = (),
+    ) -> None:
         if count <= 0:
             return
-        palette = ("#A78BFA", "#38BDF8", "#F472B6", "#FBBF24")
+        palette = palette or ("#A78BFA", "#38BDF8", "#F472B6", "#FBBF24")
         for i in range(count):
             ang = (2.0 * math.pi * i) / count + random.random() * 0.4
             spd = 35.0 + random.random() * 55.0

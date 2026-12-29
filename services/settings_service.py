@@ -22,6 +22,7 @@ from models.pet_settings import (
     normalize_agent_platform_api_version,
     normalize_agent_platform_location,
     normalize_api_provider,
+    normalize_costume_id,
     normalize_gemini_model,
     normalize_thinking_level,
 )
@@ -146,6 +147,10 @@ _SETTINGS_SCHEMA: tuple[_SettingFieldSpec, ...] = (
         "opacity",
         _make_clamped_float(0.35, 1.0),
         lambda v: round(float(v), 2),
+    ),
+    _SettingFieldSpec(
+        "costume_override", "costume", "costume_override",
+        lambda raw, _: normalize_costume_id(raw), normalize_costume_id,
     ),
     _SettingFieldSpec("show_speech_bubble", "appearance", "show_speech_bubble", _parse_bool, bool),
     _SettingFieldSpec("auto_walk", "behavior", "auto_walk", _parse_bool, bool),
@@ -292,6 +297,7 @@ class SettingsService:
 
     @staticmethod
     def _normalize_settings(settings: PetSettings) -> None:
+        settings.costume_override = normalize_costume_id(settings.costume_override)
         settings.api_provider = normalize_api_provider(settings.api_provider)
         settings.gemini_api_key = (settings.gemini_api_key or "").strip()
         settings.agent_platform_api_key = (settings.agent_platform_api_key or "").strip()
@@ -337,6 +343,13 @@ class SettingsService:
                 nested_ci[str(k).strip().lower()] = {
                     str(sk).strip().lower(): sv for sk, sv in v.items()
                 }
+
+        # 仅在缺少显式选择时迁移旧版开关，保留用户手动选定的主题。
+        costume = nested_ci.get("costume", {})
+        if "costume_override" not in costume and "costume_override" not in top_ci:
+            legacy = costume.get("auto_festival_costume", top_ci.get("auto_festival_costume"))
+            if legacy is not None:
+                s.costume_override = "auto" if _parse_bool(legacy, True) else "default"
 
         for spec in _SETTINGS_SCHEMA:
             candidate_found = False
