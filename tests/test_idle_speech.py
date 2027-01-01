@@ -12,6 +12,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication
 
 from models.character_lore import (
+    BUBBLE_ACTIVITY_OPTIONS,
     BUILTIN_PRESETS,
     DEFAULT_LINES,
     MANUAL_ONLY_BRISTLE_STATES,
@@ -334,3 +335,62 @@ def test_unfinished_actions_and_walking_are_not_interrupted_by_idle_timers(pet) 
         assert pet._trigger_idle_speech()
     assert pet._is_walking
     assert pet._motion_engine.walk.gait_mode == WalkGaitMode.RUN
+
+
+def test_autonomous_actions_play_once_then_rest_before_next(pet) -> None:
+    pet._suppress_loaded_default_greeting = True
+    pet._settings.auto_walk = False
+    pet.show()
+    QApplication.processEvents()
+    pet._ai_timer.stop()
+    pet._idle_speech_timer.stop()
+    prof = CharacterLore.get_bubble_activity_preset()
+    quirk_roll = prof.ai_walk_prob + prof.ai_quirk_prob * 0.5
+
+    with patch("views.pet_window.random.random", return_value=quirk_roll):
+        # 动作播完后由帧循环自行收回待机，不再保持到下一次决策直接衔接
+        pet._set_autonomous_pose(PetState.STRETCH)
+        pet._frame_timer_tick()
+        assert pet._override_pose == PetState.STRETCH
+        pet._autonomous_pose_until_mono = time.monotonic() - 0.1
+        finished_mono = time.monotonic()
+        pet._frame_timer_tick()
+        assert pet._override_pose is None
+        rest_sec = pet._post_action_cooldown_until_mono - finished_mono
+        assert prof.action_rest_min_sec <= rest_sec <= prof.action_rest_max_sec + 0.5
+
+        # 停顿期间 AI 节拍与已到期的闲聊都不得触发下一个动作，且下一拍对齐到停顿结束
+        pet._last_pet_activity_monotonic = pet._last_idle_speech_monotonic = time.monotonic() - 999.0
+        pet._ai_timer_tick()
+        pet._idle_speech_timer_tick()
+        assert pet._override_pose is None and not pet._is_walking
+        assert 0 < pet._ai_timer.interval() <= prof.action_rest_max_sec * 1000 + 1
+
+        # 停顿结束且闲聊已到期时优先闲聊
+        pet._post_action_cooldown_until_mono = 0.0
+        with patch.object(CharacterLore, "pick_idle_speech", return_value=("哼歌喵", PetState.HUM)):
+            pet._ai_timer_tick()
+        assert pet._override_pose == PetState.HUM
+        assert pet._last_idle_speech_line == "哼歌喵"
+
+        # 配套气泡仍在显示时保持姿势，收起后才回待机并重新停顿
+        pet._autonomous_pose_until_mono = time.monotonic() - 0.1
+        if pet._speech_bubble.isVisible():
+            pet._frame_timer_tick()
+            assert pet._override_pose == PetState.HUM
+            pet._hide_speech_bubble()
+        pet._frame_timer_tick()
+        assert pet._override_pose is None
+        assert pet._post_action_cooldown_until_mono > time.monotonic()
+
+        # 闲聊未到期时才随机下一个动作，且不与上一个重复
+        pet._post_action_cooldown_until_mono = 0.0
+        pet._ai_timer_tick()
+        assert pet._override_is_autonomous
+        assert pet._override_pose not in (None, PetState.HUM)
+
+
+def test_action_rest_is_configured_for_every_activity_preset() -> None:
+    for preset in BUBBLE_ACTIVITY_OPTIONS:
+        # 停顿不得短于决策间隔，否则实际停顿会被节拍间隔取代
+        assert preset.ai_interval_ms / 1000.0 <= preset.action_rest_min_sec < preset.action_rest_max_sec

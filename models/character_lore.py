@@ -466,6 +466,9 @@ class BubbleActivityPreset:
     ai_walk_prob: float = 0.36
     ai_quirk_prob: float = 0.26
     ai_float_prob: float = 0.10
+    # 每个动作播完后回到待机的随机停顿时长，停顿期间不触发下一个自动动作
+    action_rest_min_sec: float = 5.0
+    action_rest_max_sec: float = 9.0
 
 
 BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
@@ -480,6 +483,8 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.14,
         ai_quirk_prob=0.18,
         ai_float_prob=0.06,
+        action_rest_min_sec=10.0,
+        action_rest_max_sec=18.0,
     ),
     BubbleActivityPreset(
         "normal",
@@ -492,6 +497,8 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.36,
         ai_quirk_prob=0.26,
         ai_float_prob=0.10,
+        action_rest_min_sec=5.0,
+        action_rest_max_sec=9.0,
     ),
     BubbleActivityPreset(
         "lively",
@@ -504,6 +511,8 @@ BUBBLE_ACTIVITY_OPTIONS: tuple[BubbleActivityPreset, ...] = (
         ai_walk_prob=0.42,
         ai_quirk_prob=0.34,
         ai_float_prob=0.12,
+        action_rest_min_sec=3.0,
+        action_rest_max_sec=5.0,
     ),
 )
 _BUBBLE_ACTIVITY_MAP: dict[str, BubbleActivityPreset] = {

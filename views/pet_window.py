@@ -759,8 +759,9 @@ class PetWindow(QWidget):
         self._current_state = PetState.IDLE
         self._visual_state = PetState.IDLE
         self._override_pose: Optional[PetState] = None
-        # 区分自动闲置动作与交互临时动作：自动动作持续到下次决策直接衔接，不提前回落默认待机
+        # 区分自动闲置动作与交互临时动作：自动动作播完后回落默认待机，停顿一段时间再进入下一个
         self._override_is_autonomous = False
+        self._last_autonomous_pose: Optional[PetState] = None
         # 区分反重力同步联动动作与交互动作，避免同步动作污染连戳/摇晃或误回收正常动作
         self._override_is_sync = False
         # 仅烦恼/鼓嘴/炸毛/眩晕/生气(5秒)手动交互播放期锁定不可中断
@@ -768,7 +769,7 @@ class PetWindow(QWidget):
         # 炸毛（REDHOT）或眩晕（DIZZY）结束后衔接闹脾气（SULK）的待续标志
         self._pending_sulk_after_pose = False
         self._override_until_utc = datetime.min.replace(tzinfo=timezone.utc)
-        # 自主动作与行走/跑步的最低播完截止时间，以及动作结束后的短暂缓冲，防止动作未播完被下一定时器打断
+        # 自主动作与行走/跑步的最低播完截止时间，以及动作结束后的停顿截止时间，防止动作被打断或首尾相接连播
         self._autonomous_pose_until_mono = 0.0
         self._walk_until_mono = 0.0
         self._post_action_cooldown_until_mono = 0.0
@@ -2713,9 +2714,10 @@ class PetWindow(QWidget):
                 if self._is_sulk:
                     self._is_sulk = False
                 self._autonomous_pose_until_mono = 0.0
-                self._post_action_cooldown_until_mono = now_mono + 1.5
                 self._refresh_sprite_visual()
-                self._restart_ai_timer()
+                self._begin_action_rest()
+        elif self._is_autonomous_pose_finished(now_mono):
+            self._finish_autonomous_pose()
 
         if (
             not self._is_dragging
@@ -2917,7 +2919,6 @@ class PetWindow(QWidget):
                 self._walk_pos_x = None
                 self._walk_until_mono = 0.0
                 self._autonomous_pose_until_mono = 0.0
-                self._post_action_cooldown_until_mono = time.monotonic() + 1.5
                 self._motion_engine.clear_subpixel_offset()
                 self._settings.last_left = float(walk_ix)
                 self._schedule_settings_save()
@@ -2925,7 +2926,7 @@ class PetWindow(QWidget):
                 self._override_is_autonomous = False
                 self._current_state = self._resolve_resting_state()
                 self._refresh_sprite_visual()
-                self._restart_ai_timer()
+                self._begin_action_rest()
             else:
                 actual_x = self._actual_logical_window_x(walk_ix)
                 self._motion_engine.set_subpixel_offset(walk_res.x - actual_x, 0.0)
@@ -3497,6 +3498,14 @@ class PetWindow(QWidget):
         if self._ai_timer.isActive():
             self._ai_timer.start()
 
+    def _begin_action_rest(self) -> None:
+        """动作播完回到待机后按活跃度随机停顿，停顿期间不触发下一个自动动作或闲聊。"""
+        prof = self._idle_speech_profile()
+        self._post_action_cooldown_until_mono = time.monotonic() + random.uniform(
+            prof.action_rest_min_sec, prof.action_rest_max_sec
+        )
+        self._restart_ai_timer()
+
     def _active_clip_min_duration_sec(self) -> float:
         """若当前正在播放动态动作片段，返回其完整播放一轮所需时长。"""
         clip = self._active_clip
@@ -3515,6 +3524,26 @@ class PetWindow(QWidget):
         if clip_dur > 0.0 and self._clip_elapsed_sec < clip_dur:
             return True
         return False
+
+    def _is_autonomous_pose_finished(self, now_mono: Optional[float] = None) -> bool:
+        """自主动作已播完且可以回落待机；按住、下落或配套台词气泡仍在显示时继续保持姿势。"""
+        return (
+            self._override_pose is not None
+            and self._override_is_autonomous
+            and not self._mouse_down
+            and not self._is_falling
+            and not (self._idle_speech_bubble_active and self._speech_bubble.isVisible())
+            and not self._is_autonomous_pose_playing(now_mono)
+        )
+
+    def _finish_autonomous_pose(self) -> None:
+        """自主动作播完一次后回到默认待机，并开始动作间停顿。"""
+        self._override_pose = None
+        self._override_is_autonomous = False
+        self._autonomous_pose_until_mono = 0.0
+        self._current_state = self._resolve_resting_state()
+        self._refresh_sprite_visual()
+        self._begin_action_rest()
 
     def _is_action_in_progress(self, now_mono: Optional[float] = None) -> bool:
         """判断当前是否正在行走/跑步或有尚未播完的临时/自主动作，防止后台定时器提前打断。"""
@@ -3576,14 +3605,13 @@ class PetWindow(QWidget):
                 self._is_walking = False
                 self._walk_pos_x = None
                 self._walk_until_mono = 0.0
-                self._post_action_cooldown_until_mono = time.monotonic() + 1.5
                 self._override_pose = None
                 self._override_is_autonomous = False
                 self._current_state = self._resolve_resting_state()
                 self._refresh_sprite_visual()
                 self._update_sprite_transforms()
                 self._stage_canvas.update()
-                self._restart_ai_timer()
+                self._begin_action_rest()
 
     def _set_temporary_pose(
         self,
@@ -3619,12 +3647,13 @@ class PetWindow(QWidget):
         *,
         duration_sec: Optional[float] = None,
     ) -> None:
-        """设置持续到下一次自动决策的闲置动作，并保证播完最低时长与动态首轮周期后再切换。"""
+        """播放一次闲置动作：播完最低时长与动态首轮周期后回到待机，停顿一段时间再进入下一个。"""
         if state in MANUAL_ONLY_BRISTLE_STATES:
             state = PetState.IDLE2
         self._stop_walking(immediate=True)
         self._is_sleeping = False
         self._override_pose = state
+        self._last_autonomous_pose = state
         self._override_is_autonomous = True
         self._override_is_sync = False
         self._override_locked = False
@@ -3634,7 +3663,7 @@ class PetWindow(QWidget):
         if duration_sec is not None:
             base_hold = max(2.5, float(duration_sec))
         else:
-            # 略短于常规 AI 决策间隔，使常规节拍不卡顿，同时阻止闲聊计时器在动作刚开始时抢切
+            # 单次动作的展示时长随活跃度变化，播完即回待机
             ai_sec = self._idle_speech_profile().ai_interval_ms / 1000.0
             base_hold = min(max(2.5, ai_sec * 0.9), 4.5)
         hold_sec = max(base_hold, self._active_clip_min_duration_sec())
@@ -3700,17 +3729,18 @@ class PetWindow(QWidget):
             return False
         return True
 
+    def _is_idle_speech_due(self) -> bool:
+        if not self._can_trigger_idle_speech():
+            return False
+        idle_since = max(self._last_pet_activity_monotonic, self._last_idle_speech_monotonic)
+        return time.monotonic() - idle_since >= self._idle_speech_next_delay_sec
+
     def _idle_speech_timer_tick(self) -> None:
         # 复用低频计时器，打盹、贴边或关闭闲聊时也能跨日换装。
         if self._costume_override == "auto" and self._costume_date != datetime.now().date():
             self._refresh_costume()
-        if not self._can_trigger_idle_speech():
-            return
-        now_mono = time.monotonic()
-        idle_since = max(self._last_pet_activity_monotonic, self._last_idle_speech_monotonic)
-        if now_mono - idle_since < self._idle_speech_next_delay_sec:
-            return
-        self._trigger_idle_speech()
+        if self._is_idle_speech_due():
+            self._trigger_idle_speech()
 
     def _trigger_idle_speech(self) -> bool:
         """抽取随机台词并切换到匹配动作；仅开启默认气泡时弹出台词气泡。"""
@@ -3803,10 +3833,23 @@ class PetWindow(QWidget):
 
         if self._is_autonomous_pose_playing():
             return
+        if self._is_autonomous_pose_finished():
+            self._finish_autonomous_pose()
+            return
+
+        # 上一个动作播完后的停顿尚未结束：保持待机，并把下一拍对齐到停顿结束时刻
+        rest_left_sec = self._post_action_cooldown_until_mono - time.monotonic()
+        if rest_left_sec > 0.0:
+            self._ai_timer.setInterval(max(1, math.ceil(rest_left_sec * 1000.0)))
+            return
+
+        # 停顿结束时若闲聊已到期则优先闲聊，避免总被随机动作抢先而迟迟不说话
+        if self._is_idle_speech_due() and self._trigger_idle_speech():
+            return
 
         # 仅在打盹模式下入睡，关闭时不再随机打盹
         self._is_sleeping = False
-        prev_pose = self._override_pose if self._override_is_autonomous else None
+        prev_pose = self._last_autonomous_pose
         roll = random.random()
         walk_cutoff = prof.ai_walk_prob
         quirk_cutoff = walk_cutoff + prof.ai_quirk_prob
