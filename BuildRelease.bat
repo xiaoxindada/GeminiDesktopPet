@@ -126,6 +126,7 @@ if errorlevel 1 (
 )
 
 rem The helper is copied as a single executable, so it must carry its own runtime.
+rem The excluded stdlib modules are only reached through optional or unused imports; they pull in OpenSSL, email, decimal, etc.
 echo [4/6] Building CleanConfig.exe (--onefile, console)...
 "%PYTHON_EXE%" -m PyInstaller ^
     --noconfirm ^
@@ -137,17 +138,12 @@ echo [4/6] Building CleanConfig.exe (--onefile, console)...
     --specpath "%BUILD_WORK%\spec" ^
     --name CleanConfig ^
     --icon "%ICON%" ^
-    --exclude-module tkinter ^
-    --exclude-module PySide6 ^
-    --exclude-module shiboken6 ^
-    --exclude-module google ^
-    --exclude-module PIL ^
-    --exclude-module requests ^
-    --exclude-module urllib3 ^
-    --exclude-module certifi ^
-    --exclude-module charset_normalizer ^
-    --exclude-module idna ^
-    --exclude-module unittest ^
+    --exclude-module bz2 ^
+    --exclude-module lzma ^
+    --exclude-module tarfile ^
+    --exclude-module zipfile ^
+    --exclude-module inspect ^
+    --exclude-module unicodedata ^
     "%REPO_ROOT%\clean_config.py"
 if errorlevel 1 (
     echo [ERROR] CleanConfig build failed!

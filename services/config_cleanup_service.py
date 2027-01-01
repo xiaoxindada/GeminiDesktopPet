@@ -1,109 +1,96 @@
-"""统一用户目录（%USERPROFILE%/.GeminiDesktopPet）与启动目录快捷方式清理服务。"""
+"""清理统一用户目录（%USERPROFILE%/.GeminiDesktopPet）与启动目录快捷方式。
+
+CleanConfig.exe 会完整打包本模块的导入链，请勿在此引入界面、设置或联动探测模块。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
 import stat
-from typing import Optional
+from typing import NamedTuple
 
 from models.app_version import get_user_config_dir
-from services.app_follow_service import AppFollowService
-from services.settings_service import SettingsService
+from services.pet_process_service import PetProcessService
+from services.win32_ipc import (
+    FOLLOW_STARTUP_SHORTCUT_NAME,
+    STARTUP_SHORTCUT_NAME,
+    get_windows_startup_dir,
+)
 
 
-@dataclass(frozen=True)
-class CleanupTargets:
-    """描述需要清理的统一用户目录与开机自启快捷方式范围。"""
+class CleanupTargets(NamedTuple):
+    """需要清理的用户目录与开机自启快捷方式。"""
 
     user_config_dir: Path
     startup_shortcuts: tuple[Path, ...] = ()
 
 
-@dataclass
-class CleanupReport:
-    """汇总清理结果，便于 CLI 输出与单元测试断言。"""
+class CleanupReport(NamedTuple):
+    """清理结果；failed 为（对象说明, 错误信息）。"""
 
-    removed_paths: list[Path] = field(default_factory=list)
-    missing_paths: list[Path] = field(default_factory=list)
-    failed_paths: list[tuple[Path, str]] = field(default_factory=list)
+    removed: list[Path]
+    missing: list[Path]
+    failed: list[tuple[str, str]]
 
 
-class ConfigCleanupService:
-    """在删除/卸载桌面宠前统一清理 ~/.GeminiDesktopPet 用户目录与启动快捷方式。"""
+def resolve_default_targets() -> CleanupTargets:
+    startup_dir = get_windows_startup_dir()
+    return CleanupTargets(
+        user_config_dir=get_user_config_dir(),
+        startup_shortcuts=(
+            startup_dir / STARTUP_SHORTCUT_NAME,
+            startup_dir / FOLLOW_STARTUP_SHORTCUT_NAME,
+        ),
+    )
 
-    @staticmethod
-    def resolve_default_targets() -> CleanupTargets:
-        return CleanupTargets(
-            user_config_dir=get_user_config_dir(),
-            startup_shortcuts=(
-                SettingsService.get_startup_shortcut_path(),
-                AppFollowService.get_follow_watcher_shortcut_path(),
-            ),
-        )
 
-    @classmethod
-    def run(
-        cls,
-        targets: Optional[CleanupTargets] = None,
-        *,
-        stop_instances: bool = True,
-    ) -> CleanupReport:
-        resolved = targets or cls.resolve_default_targets()
-        report = CleanupReport()
+def run_cleanup(targets: CleanupTargets, *, stop_instances: bool = True) -> CleanupReport:
+    """执行清理。范围必须由调用方显式给出，避免误删真实用户目录。"""
+    report = CleanupReport([], [], [])
 
-        # 先停止正在运行的主进程与后台守护，释放文件占用
-        if stop_instances:
-            try:
-                AppFollowService.stop_all_instances(stop_all=True, force=True)
-            except Exception:
-                pass
-
-        cls._remove_dir(resolved.user_config_dir, report, record_missing=True)
-
-        for shortcut_path in resolved.startup_shortcuts:
-            cls._remove_file(shortcut_path, report)
-
-        return report
-
-    @classmethod
-    def _remove_dir(cls, folder: Path, report: CleanupReport, *, record_missing: bool) -> None:
-        if not folder.exists():
-            if record_missing:
-                report.missing_paths.append(folder)
-            return
+    # 先停止主进程与后台守护：释放文件占用，并防止其退出时重新写回配置。
+    if stop_instances:
         try:
-            shutil.rmtree(folder)
-            report.removed_paths.append(folder)
-        except PermissionError:
-            # 清除只读属性后重试一次，兼容只读缓存/配置文件
-            cls._clear_readonly_recursive(folder)
-            try:
-                shutil.rmtree(folder)
-                report.removed_paths.append(folder)
-            except OSError as exc:
-                report.failed_paths.append((folder, str(exc)))
-        except OSError as exc:
-            report.failed_paths.append((folder, str(exc)))
+            PetProcessService.stop_all_instances(stop_all=True, force=True)
+        except Exception as exc:
+            report.failed.append(("停止运行中的桌宠进程", str(exc) or type(exc).__name__))
 
-    @staticmethod
-    def _remove_file(file_path: Path, report: CleanupReport) -> None:
-        if not file_path.is_file():
-            return
-        try:
-            os.chmod(file_path, stat.S_IWRITE)
-            file_path.unlink()
-            report.removed_paths.append(file_path)
-        except OSError as exc:
-            report.failed_paths.append((file_path, str(exc)))
+    config_dir = targets.user_config_dir
+    if config_dir.exists():
+        _remove(config_dir, _remove_tree, report)
+    else:
+        report.missing.append(config_dir)
 
-    @staticmethod
-    def _clear_readonly_recursive(folder: Path) -> None:
+    for shortcut in targets.startup_shortcuts:
+        if shortcut.is_file():
+            _remove(shortcut, _remove_file, report)
+    return report
+
+
+def _remove(path: Path, remover, report: CleanupReport) -> None:
+    try:
+        remover(path)
+        report.removed.append(path)
+    except OSError as exc:
+        report.failed.append((str(path), str(exc)))
+
+
+def _remove_file(path: Path) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    path.unlink()
+
+
+def _remove_tree(folder: Path) -> None:
+    try:
+        shutil.rmtree(folder)
+    except PermissionError:
+        # 清除只读属性后重试一次，兼容只读缓存/配置文件
         for root, dirs, files in os.walk(folder):
             for name in (*dirs, *files):
                 try:
                     os.chmod(os.path.join(root, name), stat.S_IWRITE)
                 except OSError:
                     pass
+        shutil.rmtree(folder)

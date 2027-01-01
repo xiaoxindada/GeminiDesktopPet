@@ -238,17 +238,17 @@ def test_background_watcher_exits_when_gui_takes_over(tmp_path, monkeypatch) -> 
 
 def test_stopping_watcher_waits_and_never_kills_its_gui_child(monkeypatch) -> None:
     from unittest.mock import Mock, call
-    from services import app_follow_service as follow
+    from services import pet_process_service as process
 
     lifecycle = Mock()
     watcher = lifecycle.watcher
-    monkeypatch.setattr(follow, "Win32Event", Mock(return_value=lifecycle.event))
+    monkeypatch.setattr(process, "Win32Event", Mock(return_value=lifecycle.event))
     lifecycle.read_marker.return_value = watcher
-    monkeypatch.setattr(follow.AppFollowService, "try_get_live_watcher_process", lifecycle.read_marker)
+    monkeypatch.setattr(process.PetProcessService, "try_get_live_watcher_process", lifecycle.read_marker)
     lifecycle.wait.side_effect = [False, True]
-    monkeypatch.setattr(follow.AppFollowService, "wait_for_process_exit", lifecycle.wait)
+    monkeypatch.setattr(process.PetProcessService, "wait_for_process_exit", lifecycle.wait)
 
-    follow.AppFollowService.stop_follow_watcher()
+    process.PetProcessService.stop_follow_watcher()
 
     assert lifecycle.mock_calls == [
         call.read_marker(),

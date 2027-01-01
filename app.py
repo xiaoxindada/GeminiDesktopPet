@@ -13,14 +13,11 @@ from typing import Optional
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication
 
-from models import (
-    CharacterLore,
-    CharacterProfile,
-    PetSettings,
-    PetState,
-    PetStyleMode,
-)
 from models.app_version import AppVersion
+from models.character_lore import CharacterLore
+from models.character_profile import CharacterProfile
+from models.pet_settings import PetSettings, PetStyleMode
+from models.pet_state import PetState
 from services.antigravity_quota_service import AntigravityQuotaService
 from services.antigravity_watcher_service import AntigravityWatcherService
 from services.app_follow_service import AppFollowService

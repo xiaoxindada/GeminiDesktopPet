@@ -62,29 +62,31 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from models import (
-    API_PROVIDER_AGENT_PLATFORM,
-    API_PROVIDER_GEMINI_DEVELOPER,
+from models.character_lore import (
     COSTUME_OPTIONS,
     CharacterLore,
-    CharacterProfile,
+    get_costume_option,
+    resolve_active_costume_id,
+)
+from models.character_profile import CharacterProfile
+from models.pet_settings import (
+    API_PROVIDER_AGENT_PLATFORM,
+    API_PROVIDER_GEMINI_DEVELOPER,
     DEFAULT_GEMINI_MODEL,
     DockSide,
     PetSettings,
-    PetState,
     PetStyleMode,
     format_api_provider_label,
     format_model_display_name,
     format_thinking_level_label,
-    get_costume_option,
     get_supported_thinking_levels,
     normalize_api_provider,
     normalize_costume_id,
     normalize_gemini_model,
     normalize_thinking_level,
-    resolve_active_costume_id,
     resolve_effective_thinking_level,
 )
+from models.pet_state import PetState
 from services.action_clip import ActionClip, analyze_pixmap_metrics
 from services.antigravity_chat_collector import AntigravityChatCollector, SyncEvent
 from services.antigravity_chat_sync_service import AntigravityChatSyncService, SyncedConversation

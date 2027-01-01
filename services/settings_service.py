@@ -27,12 +27,10 @@ from models.pet_settings import (
     normalize_thinking_level,
 )
 from services.win32_ipc import (
-    get_windows_startup_dir,
+    STARTUP_SHORTCUT_NAME,
     is_startup_entry_enabled,
     set_startup_entry_enabled,
 )
-
-STARTUP_SHORTCUT_NAME = "GeminiDesktopPet.lnk"
 
 
 def _parse_bool(raw: Any, current: bool) -> bool:
@@ -377,10 +375,6 @@ class SettingsService:
                     setattr(s, spec.attr, spec.parse_value(candidate_val, getattr(s, spec.attr)))
                 except Exception:
                     pass
-
-    @classmethod
-    def get_startup_shortcut_path(cls) -> Path:
-        return get_windows_startup_dir() / STARTUP_SHORTCUT_NAME
 
     @classmethod
     def is_startup_enabled(cls) -> bool:

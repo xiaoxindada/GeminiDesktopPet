@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 from typing import Any, Iterable, Optional
-import uuid
 
 MAIN_MUTEX_NAME = "GeminiDesktopPet_SingleInstance_Mutex"
 WATCHER_MUTEX_NAME = "GeminiDesktopPet_FollowWatcher_Mutex"
@@ -20,6 +19,9 @@ WAKE_GEMINI_EVENT_NAME = "GeminiDesktopPet_WakeGeminiSignal_Event"
 CLOSE_EVENT_NAME = "GeminiDesktopPet_CloseSignal_Event"
 STOP_WATCHER_EVENT_NAME = "GeminiDesktopPet_StopFollowWatcher_Event"
 STOP_ALL_EVENT_NAME = "GeminiDesktopPet_StopAll_Event"
+
+STARTUP_SHORTCUT_NAME = "GeminiDesktopPet.lnk"
+FOLLOW_STARTUP_SHORTCUT_NAME = "GeminiDesktopPet_FollowWatcher.lnk"
 
 _ERROR_ALREADY_EXISTS = 183
 _SYNCHRONIZE = 0x00100000
@@ -453,8 +455,9 @@ class _COMGUID(ctypes.Structure):
 
 
 def _make_guid(guid_text: str) -> _COMGUID:
-    u = uuid.UUID(guid_text)
-    return _COMGUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+    # 仅解析固定格式常量，不引入 uuid，避免独立 exe 连带打包 platform、_wmi、_uuid 等模块。
+    d1, d2, d3, d4, d5 = guid_text.split("-")
+    return _COMGUID(int(d1, 16), int(d2, 16), int(d3, 16), (ctypes.c_ubyte * 8)(*bytes.fromhex(d4 + d5)))
 
 
 def get_windows_startup_dir() -> Path:
