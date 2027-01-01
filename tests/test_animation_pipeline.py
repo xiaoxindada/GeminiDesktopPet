@@ -1457,9 +1457,6 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
             for eff in PetSoundEffect:
                 ok = svc._play_item((svc._wav_bytes[eff], svc._wav_buffers[eff]))
                 self.assertTrue(ok, f"effect {eff} failed to play via memory async buffer")
-            for idx, raw in enumerate(svc._boing_tiers):
-                ok = svc._play_item((raw, svc._boing_tier_buffers[idx]))
-                self.assertTrue(ok, f"boing tier {idx} failed to play")
 
             # 验证 winmm 不可用时回退到同步 winsound.PlaySound（不带 SND_ASYNC）
             svc._play_sound_w = None

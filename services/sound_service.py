@@ -36,7 +36,6 @@ class PetSoundEffect(str, Enum):
     CHIME = "chime"
     PURR = "purr"
     SPARKLE = "sparkle"
-    BOING = "boing"
     ANGRY = "angry"
 
 
@@ -112,25 +111,13 @@ class SoundService:
             PetSoundEffect.SPARKLE: _synthesize_notes(
                 [(880, 0.045, 0.12), (1174.6, 0.05, 0.12), (1567.9, 0.09, 0.13)]
             ),
-            PetSoundEffect.BOING: _synthesize_sweep(340, 620, 0.11, 0.16),
             PetSoundEffect.ANGRY: _synthesize_sweep(480, 220, 0.12, 0.18),
         }
-        # 按撞击/弹跳力度预合成三档 BOING 音色，运行时零主线程合成开销
-        self._boing_tiers: tuple[bytes, bytes, bytes] = (
-            _synthesize_sweep(270, 470, 0.095, 0.11),
-            self._wav_bytes[PetSoundEffect.BOING],
-            _synthesize_sweep(390, 760, 0.125, 0.21),
-        )
         # 预分配常驻 C 内存缓冲区并在整个生命周期保持强引用，供 winmm.PlaySoundW 安全异步读取
         self._wav_buffers: dict[PetSoundEffect, Any] = {
             eff: ctypes.create_string_buffer(raw, len(raw))
             for eff, raw in self._wav_bytes.items()
         }
-        self._boing_tier_buffers: tuple[Any, Any, Any] = (
-            ctypes.create_string_buffer(self._boing_tiers[0], len(self._boing_tiers[0])),
-            self._wav_buffers[PetSoundEffect.BOING],
-            ctypes.create_string_buffer(self._boing_tiers[2], len(self._boing_tiers[2])),
-        )
         self._worker = threading.Thread(
             target=self._audio_worker_loop,
             name="GeminiDesktopPetSoundWorker",
@@ -138,18 +125,12 @@ class SoundService:
         )
         self._worker.start()
 
-    def play(self, effect: PetSoundEffect, *, intensity: Optional[float] = None) -> None:
+    def play(self, effect: PetSoundEffect) -> None:
         if not self.enabled or self._disposed:
             return
         now = time.monotonic()
-        if effect == PetSoundEffect.BOING and intensity is not None:
-            lvl = max(0.0, min(1.0, float(intensity)))
-            tier_idx = 0 if lvl < 0.35 else (1 if lvl < 0.72 else 2)
-            raw = self._boing_tiers[tier_idx]
-            c_buf = self._boing_tier_buffers[tier_idx] if tier_idx < len(self._boing_tier_buffers) else None
-        else:
-            raw = self._wav_bytes.get(effect)
-            c_buf = self._wav_buffers.get(effect)
+        raw = self._wav_bytes.get(effect)
+        c_buf = self._wav_buffers.get(effect)
         if not raw:
             return
         with self._lock:
@@ -222,4 +203,3 @@ class SoundService:
         with self._playback_lock:
             self._purge_playback()
             self._wav_buffers.clear()
-            self._boing_tier_buffers = ()

@@ -2793,8 +2793,6 @@ class PetWindow(QWidget):
             if res.bounced_wall:
                 self._motion_engine.trigger_wall_rebound(res.bounced_wall_side, res.wall_impact_speed)
                 wall_lvl = max(0.0, min(1.0, (res.wall_impact_speed - 220.0) / 1400.0))
-                if res.wall_impact_speed >= 260.0:
-                    self._sound.play(PetSoundEffect.BOING, intensity=wall_lvl)
                 if res.wall_impact_speed >= 680.0 and self._settings.particles_enabled:
                     srect = self._get_local_sprite_rect()
                     if res.bounced_wall_side == -1:
@@ -2818,8 +2816,6 @@ class PetWindow(QWidget):
                     intensity=self._throw_intensity,
                 )
                 floor_lvl = max(0.0, min(1.0, (res.landed_impact_vy - 200.0) / 1450.0))
-                if res.bounced_floor or res.landed_impact_vy >= 200.0:
-                    self._sound.play(PetSoundEffect.BOING, intensity=floor_lvl)
                 if res.landed_impact_vy >= 620.0 and self._settings.particles_enabled:
                     srect = self._get_local_sprite_rect()
                     self._particle_system.spawn_impact_burst(
