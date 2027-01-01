@@ -99,6 +99,30 @@ def test_blacklisted_apps_are_excluded_even_when_fullscreen_with_d3d() -> None:
     assert not classify_window_candidate(crash_tool, deep_inspector=inspector).is_game
 
 
+def test_wallpaper_engine_renderers_never_trigger_game_mode() -> None:
+    # 壁纸子进程没有主窗口，但会持续使用 GPU，安装目录也带有 Steam DLL。
+    fingerprint = StaticExeFingerprint(has_engine_marker=True, engine_markers=("steam_api64.dll",))
+    gpu = ProcessGpuMetrics(util_3d_pct=7.0)
+    for name, path in (
+        ("webwallpaper64.exe", r"D:\Steam\steamapps\common\wallpaper_engine\bin\webwallpaper64.exe"),
+        ("WebWallpaper32.exe", r"D:\Tools\bin\WebWallpaper32.exe"),
+        ("renderer.exe", r"D:\Apps\Wallpaper Engine\bin\renderer.exe"),
+        ("helper.exe", r"D:\Steam\steamapps\common\wallpaper_engine\bin\helper.exe"),
+    ):
+        snapshot = SystemGameSnapshot(
+            processes=((101, name), (102, "Game.exe")),
+            process_paths=((101, path), (102, r"D:\Games\Game.exe")),
+            gpu_metrics=((101, gpu), (102, gpu)),
+        )
+        detected = detect_running_games(snapshot, fingerprint_fn=lambda _: fingerprint)
+        assert set(detected) == {102}, name
+        assert detected[102].reason == "on_disk_engine_gpu"
+        assert not classify_window_candidate(
+            _win(process_name=name, exe_path=path, gpu_metrics=gpu),
+            fingerprint_fn=lambda _: fingerprint,
+        ).is_game
+
+
 def test_process_launch_and_window_multi_signal_detection() -> None:
     # 1. 游戏进程刚启动、主窗口尚未创建时即可按进程名立即识别
     launch_snap = SystemGameSnapshot(
@@ -250,6 +274,20 @@ def test_game_detect_setting_persists_in_user_config() -> None:
         settings = PetSettings(game_detect_enabled=False)
         svc.save(settings)
         assert svc.load().game_detect_enabled is False
+
+
+def test_suppression_without_a_game_window_does_not_send_pet_to_bottom() -> None:
+    with (
+        patch.object(win32_ipc._user32, "SetWindowPos", return_value=1) as move,
+        patch.object(win32_ipc._user32, "IsWindow", return_value=0) as is_window,
+        patch.object(win32_ipc._user32, "GetWindowLongPtrW", return_value=win32_ipc._WS_EX_TOPMOST),
+    ):
+        for target in (0, 0x1111, 0x2222, 0x3333):
+            # 依次模拟尚无主窗、自身、已失效句柄、游戏自身已置顶。
+            is_window.return_value = target == 0x3333
+            move.reset_mock()
+            assert win32_ipc.set_window_topmost(0x1111, False, behind_hwnd=target)
+            assert [call.args[1] for call in move.call_args_list] == [win32_ipc._HWND_NOTOPMOST]
 
 
 def test_set_window_topmost_sinks_behind_game_and_falls_back_to_bottom() -> None:

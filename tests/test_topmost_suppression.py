@@ -124,9 +124,12 @@ def test_pet_and_speech_bubble_restore_topmost_after_hidden_unsuppress(
 
         pet._hide_speech_bubble()
         app.processEvents()
+        calls.clear()
         pet.show_bubble("游戏进行中的普通提示", 4.0, force=True)
         app.processEvents()
         assert _is_hwnd_topmost(int(pet._speech_bubble.winId())) is False
+        # 拖拽过程中也可能弹出新气泡，不应因此再次降低桌宠主窗口的层级。
+        assert (pet_hwnd, False) not in calls
 
         # 3. 气泡与桌宠隐藏期间解除抑制，窗口应保持隐藏并同步恢复已创建句柄的置顶标志。
         pet._hide_speech_bubble()

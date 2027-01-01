@@ -2295,7 +2295,8 @@ class PetWindow(QWidget):
             if reveal_bubble and not was_visible:
                 self._speech_bubble.show()
                 if self._topmost_suppressed:
-                    self._sync_window_topmost()
+                    # 拖动中弹出气泡时只调整新显示的气泡，避免把桌宠再次压回其他窗口下方。
+                    self._sync_bubble_window_styles()
                 else:
                     self._speech_bubble.raise_()
             # 重新排版气泡后，保持已打开的聊天菜单处于气泡前方。

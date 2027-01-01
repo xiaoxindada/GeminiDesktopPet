@@ -346,13 +346,14 @@ def set_window_topmost(hwnd: int, topmost: bool, *, behind_hwnd: int = 0) -> boo
         if topmost:
             return bool(_user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, flags))
         ok = bool(_user32.SetWindowPos(hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0, flags))
-        # 仅用 HWND_NOTOPMOST 会把窗口停在普通窗口最前，仍可能压在无边框游戏上；
-        # 目标是非置顶窗口时紧贴其后，若目标已提权（UIPI）或自身置顶则回落到 HWND_BOTTOM。
-        placed = False
-        if behind_hwnd and behind_hwnd != hwnd and _user32.IsWindow(behind_hwnd):
-            behind_ex = int(_user32.GetWindowLongPtrW(behind_hwnd, _GWL_EXSTYLE))
-            if not (behind_ex & _WS_EX_TOPMOST):
-                placed = bool(_user32.SetWindowPos(hwnd, behind_hwnd, 0, 0, 0, 0, flags))
+        # 进程可能先于游戏窗口被检测到。没有有效目标时只取消置顶，
+        # 避免把桌宠压到所有应用后面；主窗口就绪后检测服务会再次同步。
+        if not behind_hwnd or behind_hwnd == hwnd or not _user32.IsWindow(behind_hwnd):
+            return ok
+        if int(_user32.GetWindowLongPtrW(behind_hwnd, _GWL_EXSTYLE)) & _WS_EX_TOPMOST:
+            return ok
+        # 普通无边框游戏仍需显式排到其后，仅在相对放置失败时退到底层。
+        placed = bool(_user32.SetWindowPos(hwnd, behind_hwnd, 0, 0, 0, 0, flags))
         if not placed:
             placed = bool(_user32.SetWindowPos(hwnd, _HWND_BOTTOM, 0, 0, 0, 0, flags))
         return ok and placed

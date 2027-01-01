@@ -288,6 +288,10 @@ _NON_GAME_PROCESS_NAMES: frozenset[str] = frozenset(
         "playnite.fullscreenapp.exe",
         "wallpaper32.exe",
         "wallpaper64.exe",
+        "webwallpaper32.exe",
+        "webwallpaper64.exe",
+        "wallpaperservice32.exe",
+        "wallpaperservice64.exe",
         "ui32.exe",
         "losslessscaling.exe",
         "borderlessgaming.exe",
@@ -768,6 +772,10 @@ def _is_blacklisted_process(process_name_low: str, exe_path_low: str) -> bool:
         if norm_exe == sys_root or norm_exe.startswith(sys_root + "\\"):
             return True
         if _is_non_game_windowsapps_path(norm_exe):
+            return True
+        # Wallpaper Engine 的子进程也会使用 3D GPU，父目录的 Steam DLL 会命中引擎指纹。
+        # 按完整目录段排除，覆盖不同版本的辅助进程，不影响同一游戏库的其他游戏。
+        if "\\wallpaper_engine\\" in norm_exe or "\\wallpaper engine\\" in norm_exe:
             return True
 
     if not process_name_low:
