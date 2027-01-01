@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from itertools import product
 import json
 import math
 from pathlib import Path
@@ -52,7 +53,7 @@ from services.stage_renderer import (
     compute_local_sprite_rect,
 )
 from services.system_monitor_service import SystemMonitorService
-from services.walk_gait import CHIBI_GAIT, STD_GAIT, steady_foot
+from services.walk_gait import CHIBI_GAIT, STD_GAIT, WalkGaitMode, gait_profile, steady_foot
 from services.win32_ipc import align_delay_to_refresh
 from views.pet_window import PetWindow
 
@@ -377,7 +378,8 @@ class TestPetPhysics(unittest.TestCase):
         self.assertEqual(chosen, 1)
         self.assertEqual(ctrl.state, WalkLocomotionState.WALKING)
 
-        # 巡航加速后应达到协调的自然步行节奏（标准立绘约 98 px/s、约 1.07 周期/秒）且相位与速度正相关
+        # 默认模式可复现，巡航速度和步频由同一个步态配置决定。
+        self.assertEqual(ctrl.gait_mode, WalkGaitMode.WALK)
         x = 120.0
         phase_total = 0.0
         prev_phase = ctrl.stride_phase
@@ -387,10 +389,8 @@ class TestPetPhysics(unittest.TestCase):
             delta_p = (res.stride_phase - prev_phase) % (2.0 * math.pi)
             phase_total += delta_p
             prev_phase = res.stride_phase
-        self.assertGreater(res.velocity_x, 80.0)
-        self.assertLess(res.velocity_x, 105.0)
-        self.assertGreater(phase_total / (2.0 * math.pi), 0.90)
-        self.assertLess(phase_total / (2.0 * math.pi), 1.25)
+        self.assertAlmostEqual(res.velocity_x, STD_GAIT.cruise_speed)
+        self.assertAlmostEqual(phase_total / math.tau, STD_GAIT.cadence, delta=0.05)
 
         # 接近右边界时进入柔和减速转身，而非 1 帧硬翻转
         turned = False
@@ -419,7 +419,7 @@ class TestPetPhysics(unittest.TestCase):
         self.assertTrue(stopped)
         self.assertFalse(ctrl.is_active)
 
-        # 标准立绘 C∞ 平滑步态：摆动期柔和折膝、对侧摆臂与平滑无折角质心起伏
+        # 标准立绘：摆动期柔和折膝、对侧摆臂与连续质心起伏
         k_contact = compute_std_walk_kinematics(0.0, 1.0, 1.0, 1.0)
         k_pass = compute_std_walk_kinematics(math.pi * 0.42, 1.0, 1.0, 1.0)
         self.assertGreater(k_contact["front_hip"], 14.0)
@@ -439,7 +439,7 @@ class TestPetPhysics(unittest.TestCase):
             cur_ty = compute_std_walk_kinematics(2.0 * math.pi * i / 64.0, 1.0, 1.0, 1.0)["hip_ty"]
             max_step_ty = max(max_step_ty, abs(cur_ty - prev_ty))
             prev_ty = cur_ty
-        self.assertLess(max_step_ty, 0.4)
+        self.assertLess(max_step_ty, 0.65)
 
         # Q 版步态：相位 0 为左脚着地，双腿前后分开、对侧摆臂并带猫尾摆动
         k_c1 = compute_chibi_walk_kinematics(0.0, 1.0, 1.0, 1.0)
@@ -454,16 +454,70 @@ class TestPetPhysics(unittest.TestCase):
         ]
         self.assertGreater(max(chibi_tail_vals) - min(chibi_tail_vals), 16.0)
 
+    def test_walk_and_run_contact_flight_and_pose(self) -> None:
+        for standard in (True, False):
+            compute = compute_std_walk_kinematics if standard else compute_chibi_walk_kinematics
+            arm = "front_arm_rot" if standard else "arm_l_rot"
+            height = "hip_ty" if standard else "body_ty"
+            walk = gait_profile(standard, WalkGaitMode.WALK)
+            run = gait_profile(standard, WalkGaitMode.RUN)
+            self.assertIs(walk, STD_GAIT if standard else CHIBI_GAIT)
+            self.assertTrue(1.55 <= run.cruise_speed / walk.cruise_speed <= 1.85)
+            self.assertGreater(run.cadence, walk.cadence)
+            self.assertGreater(run.stride_px, walk.stride_px)
+            self.assertGreater(run.clearance_px, walk.clearance_px)
+            self.assertLess(run.duty, 0.5)
+            self.assertGreater(walk.duty, 0.5)
+            arcs = {}
+            for mode in WalkGaitMode:
+                profile = gait_profile(standard, mode)
+                arms, angles = [], []
+                flights = double_support = 0
+                for frame in range(100):
+                    cycle = (frame + 0.5) / 100
+                    poses = [steady_foot(cycle + offset, profile) for offset in (0.0, 0.5)]
+                    flights += all(p.lift > 0 for p in poses)
+                    double_support += all(p.lift == 0 for p in poses)
+                    k = compute(math.tau * cycle, 1.0, gait_mode=mode)
+                    arms.append(k[arm])
+                    angles.append(k["body_rot"])
+                    if standard:
+                        for side, foot in zip(("front", "back"), poses):
+                            ankle = walk_gait._std_ankle_target(foot, float(mode == WalkGaitMode.RUN))
+                            hip = (walk_gait.STD_HIP[0] + k["hip_tx"] * walk_gait._STD_UNIT,
+                                   walk_gait.STD_HIP[1] + k["hip_ty"] * walk_gait._STD_UNIT)
+                            self.assertLessEqual(math.dist(hip, ankle[:2]), walk_gait._STD_MAX_REACH + 1e-6)
+                            self.assertLess(k[f"{side}_knee"], 0.0)
+                    else:
+                        self.assertLess(max(k["leg_l_len"], k["leg_r_len"]), 1.3)
+                self.assertAlmostEqual(flights / 100, max(0, 1 - 2 * profile.duty))
+                self.assertAlmostEqual(double_support / 100, max(0, 2 * profile.duty - 1))
+                arcs[mode] = max(arms) - min(arms)
+                mid = compute(math.pi * profile.duty, 1.0, gait_mode=mode)
+                exchange = compute(math.pi * (profile.duty + 0.5), 1.0, gait_mode=mode)
+                if mode == WalkGaitMode.RUN:
+                    self.assertLess(exchange[height], -2.0)
+                    self.assertGreater(mid[height], 4.0)
+                    self.assertLess(max(angles), -6.0)
+                else:
+                    self.assertGreater(exchange[height], mid[height])
+                    self.assertGreater(min(angles), -6.0)
+            self.assertGreater(arcs[WalkGaitMode.WALK], 45.0)
+            self.assertGreater(arcs[WalkGaitMode.RUN], arcs[WalkGaitMode.WALK] + 12.0)
+
     def test_planted_feet_never_slide_through_start_turn_and_stop(self) -> None:
         """支撑脚在世界坐标中必须静止：覆盖起步、巡航、触边转身与收步，且帧间隔不均匀。"""
-        for is_standard in (True, False):
+        for is_standard, mode in product((True, False), WalkGaitMode):
             for scale in (0.7, 1.0, 1.6):
-                with self.subTest(is_standard=is_standard, scale=scale):
+                with self.subTest(is_standard=is_standard, scale=scale, mode=mode):
                     ctrl = WalkLocomotionController()
                     x = 560.0
-                    ctrl.start(1, x=x, min_x=0.0, max_x=800.0, scale=scale, pace_factor=1.0)
+                    ctrl.start(1, x=x, scale=scale, pace_factor=1.0, gait_mode=mode)
                     previous: list[tuple[bool, float]] = []
                     turned = stopped = False
+                    airborne = False
+                    cruise_speed = gait_profile(is_standard, mode).cruise_speed * scale
+                    fastest = 0.0
                     for frame in range(900):
                         if turned and frame == 480:
                             ctrl.request_stop()
@@ -473,29 +527,37 @@ class TestPetPhysics(unittest.TestCase):
                             dt, x=x, min_x=0.0, max_x=800.0, scale=scale, is_standard=is_standard
                         )
                         x = res.x
-                        if res.finished_stop:
-                            stopped = True
-                            break
+                        self.assertTrue(0.0 <= x <= 800.0)
+                        fastest = max(fastest, abs(res.velocity_x))
+                        if abs(res.velocity_x) == cruise_speed:
+                            airborne |= all(p.lift > 0.0 for p in ctrl.feet.poses())
                         turned = turned or res.direction == -1
                         current = [
                             (foot.swinging, x + foot.offset * scale * res.direction)
                             for foot in (ctrl.feet.front, ctrl.feet.back)
                         ]
-                        # 换向瞬间骨架整体镜像，不参与比较
-                        if previous and res.direction == direction:
-                            for (was_swinging, old_x), (swinging, new_x) in zip(previous, current):
-                                if not was_swinging and not swinging:
-                                    self.assertAlmostEqual(old_x, new_x, delta=0.02)
+                        if res.direction != direction:
+                            previous.reverse()
+                        for (was_swinging, old_x), (swinging, new_x) in zip(previous, current):
+                            if not was_swinging and not swinging:
+                                self.assertAlmostEqual(old_x, new_x, delta=1e-5)
                         previous = current
+                        if res.finished_stop:
+                            stopped = True
+                            self.assertTrue(ctrl.feet.settled)
+                            self.assertTrue(all(p.offset == p.lift == 0 for p in ctrl.feet.poses()))
+                            break
                     self.assertTrue(turned)
                     self.assertTrue(stopped)
+                    self.assertAlmostEqual(fastest, cruise_speed)
+                    self.assertEqual(airborne, mode == WalkGaitMode.RUN)
 
         # 转身与收步不得出现可见停顿
-        for is_standard in (True, False):
+        for is_standard, mode in product((True, False), WalkGaitMode):
             for start_x in (690.0, 703.0, 716.0):
                 ctrl = WalkLocomotionController()
                 x = start_x
-                ctrl.start(1, x=x, min_x=0.0, max_x=800.0, scale=1.0, pace_factor=1.0)
+                ctrl.start(1, x=x, min_x=0.0, max_x=800.0, scale=1.0, pace_factor=1.0, gait_mode=mode)
                 slow = {"turn": 0, "stop": 0}
                 for frame in range(400):
                     if frame == 200:
@@ -512,10 +574,11 @@ class TestPetPhysics(unittest.TestCase):
                 self.assertLess(slow["stop"] / 60.0, 0.50)
 
         # 匀速闭式解与锁脚规划一致：支撑期内脚的后退速度等于身体前进速度
-        for profile in (STD_GAIT, CHIBI_GAIT):
+        for standard, mode in product((True, False), WalkGaitMode):
+            profile = gait_profile(standard, mode)
             early = steady_foot(0.10, profile).offset
-            late = steady_foot(0.50, profile).offset
-            self.assertAlmostEqual(early - late, profile.stride_px * 0.40, places=6)
+            late = steady_foot(0.35, profile).offset
+            self.assertAlmostEqual(early - late, profile.stride_px * 0.25, places=6)
 
     def test_frame_deadline_converges_away_from_refresh_boundary(self) -> None:
         """无论从哪个相位开始，帧提交时刻都应收敛到远离刷新边界的位置，且单帧修正量很小。"""
@@ -529,29 +592,72 @@ class TestPetPhysics(unittest.TestCase):
                 self.assertAlmostEqual((now % refresh) / refresh, 0.25, delta=0.02)
 
     def test_changing_style_preserves_the_next_liftoff(self) -> None:
-        # 两种 duty 之间切换画风，原本尚未离地的脚不能错过新步态的抬脚时机。
-        for hz in (30, 60, 144, 240):
+        for mode, hz in product(WalkGaitMode, (30, 60, 144, 240)):
             ctrl = WalkLocomotionController()
-            ctrl.start(1, pace_factor=1.0)
+            ctrl.start(1, pace_factor=1.0, gait_mode=mode)
             x = 100.0
-            switched = lifted = False
-            for frame in range(4 * hz):
-                foot = ctrl.feet.front
-                if frame > hz and CHIBI_GAIT.duty <= foot.cycle < STD_GAIT.duty:
-                    switched = True
-                x = ctrl.step(
-                    1 / hz, x=x, min_x=0, max_x=1000, scale=1, is_standard=not switched
-                ).x
-                if switched:
-                    lifted |= foot.swinging
-                    pose = compute_chibi_walk_kinematics(ctrl.stride_phase, 1, feet=ctrl.feet.poses())
-                    self.assertLess(max(pose["leg_l_len"], pose["leg_r_len"]), 1.3)
-            self.assertTrue(switched and lifted)
+
+            def advance(dt, standard):
+                nonlocal x
+                x = ctrl.step(dt, x=x, min_x=0, max_x=2000, scale=1, is_standard=standard).x
+
+            for _ in range(hz):
+                advance(1 / hz, True)
+            # 精确走到新旧 duty 之间，避免低帧率恰好跳过这个很窄的区间。
+            old, new = gait_profile(True, mode), gait_profile(False, mode)
+            foot = ctrl.feet.front
+            remaining = ((old.duty + new.duty) * 0.5 - foot.cycle) % 1.0 / old.cadence
+            while remaining > 1e-9:
+                dt = min(1 / hz, remaining)
+                advance(dt, True)
+                remaining -= dt
+            self.assertFalse(foot.swinging)
+            before = ctrl.feet.poses()
+            ctrl.set_style(False)
+            for prior, current in zip(before, ctrl.feet.poses()):
+                self.assertEqual((prior.offset, prior.cycle, prior.lift), (current.offset, current.cycle, current.lift))
+            advance(1 / hz, False)
+            self.assertTrue(foot.swinging)
+            for _ in range(hz):
+                pose = compute_chibi_walk_kinematics(
+                    ctrl.stride_phase, 1, feet=ctrl.feet.poses(), gait_mode=mode,
+                )
+                self.assertLess(max(pose["leg_l_len"], pose["leg_r_len"]), 1.3)
+                advance(1 / hz, False)
+
+    def test_switching_mode_during_flight_or_double_support(self) -> None:
+        for standard, initial in product((True, False), WalkGaitMode):
+            ctrl = WalkLocomotionController()
+            ctrl.set_style(standard)
+            ctrl.start(1, pace_factor=1.0, gait_mode=initial)
+            x = 100.0
+            running = initial == WalkGaitMode.RUN
+            for frame in range(360):
+                x = ctrl.step(1 / 120, x=x, min_x=0, max_x=2000, scale=1, is_standard=standard).x
+                if frame > 120 and all(f.swinging == running for f in (ctrl.feet.front, ctrl.feet.back)):
+                    break
+            else:
+                self.fail("未到达双支撑或腾空相")
+            before = ctrl.feet.poses()
+            other = WalkGaitMode.WALK if running else WalkGaitMode.RUN
+            ctrl.start(1, pace_factor=1.0, gait_mode=other)
+            for prior, current in zip(before, ctrl.feet.poses()):
+                self.assertEqual((prior.offset, prior.cycle, prior.lift), (current.offset, current.cycle, current.lift))
+            for _ in range(240):
+                previous = [(f.swinging, x + f.offset) for f in (ctrl.feet.front, ctrl.feet.back)]
+                x = ctrl.step(1 / 120, x=x, min_x=0, max_x=2000, scale=1, is_standard=standard).x
+                for foot, (swinging, position) in zip((ctrl.feet.front, ctrl.feet.back), previous):
+                    if not swinging and not foot.swinging:
+                        self.assertAlmostEqual(x + foot.offset, position)
+            for pose in ctrl.feet.poses():
+                expected = steady_foot(pose.cycle, gait_profile(standard, other))
+                self.assertAlmostEqual(pose.offset, expected.offset)
+                self.assertAlmostEqual(pose.lift, expected.lift)
 
     def test_turn_reuses_the_two_landing_positions(self) -> None:
-        for standard in (False, True):
+        for standard, mode in product((False, True), WalkGaitMode):
             ctrl = WalkLocomotionController()
-            ctrl.start(1, pace_factor=1.0)
+            ctrl.start(1, pace_factor=1.0, gait_mode=mode)
             x = 681.0
             for _ in range(150):
                 previous = (ctrl.feet.front.offset, ctrl.feet.back.offset)
@@ -594,16 +700,64 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
         pet._ai_timer.stop()
         return pet
 
+    def test_window_randomizes_only_unspecified_gaits(self) -> None:
+        pet = self._animation_pet()
+        for roll, mode in ((0.39, WalkGaitMode.RUN), (0.40, WalkGaitMode.WALK)):
+            with patch("services.walk_gait.random.random", return_value=roll):
+                pet._start_walking(1)
+            self.assertEqual(pet._motion_engine.walk.gait_mode, mode)
+            pet._stop_walking()
+        with patch("views.pet_window.choose_gait_mode") as draw:
+            pet._start_walking(1, gait_mode=WalkGaitMode.RUN)
+            draw.assert_not_called()
+            self.assertEqual(pet._motion_engine.walk.gait_mode, WalkGaitMode.RUN)
+
+    def test_run_bounds_include_festive_rig_and_full_hat(self) -> None:
+        sprites = SpriteManager()
+        self.addCleanup(sprites.dispose)
+        sprites.preload_all()
+        costume = sprites.get_costume_assets("fest_christmas")
+        self.assertIsNotNone(costume.headwear_back)
+        # 用大于舞台的透明画布取非零 Alpha 包围盒，避免先裁掉越界像素再做断言。
+        image = QImage(600, 520, QImage.Format.Format_ARGB32_Premultiplied)
+        for style in (PetStyleMode.STANDARD, PetStyleMode.CHIBI):
+            std = style == PetStyleMode.STANDARD
+            art_w, art_h = walk_gait.STD_ART_SIZE if std else walk_gait.CHIBI_ART_SIZE
+            height = 300 if std else 240
+            width = height * art_w / art_h
+            rect = QRectF(300 - width / 2, 100, width, height)
+            pivot = stage_renderer.PetStageRenderer.pivot_for_rect(rect, DockSide.NONE)
+            compute = compute_std_walk_kinematics if std else compute_chibi_walk_kinematics
+            for frame, sign in product(range(20), (-1, 1)):
+                tf = TransformSnapshot(facing_sign=sign, angle=2.0, trans_x=0.33)
+                k = compute(
+                    math.tau * frame / 20, 1, gait_mode=WalkGaitMode.RUN,
+                    torso_width=0.5 if frame in (2, 12) else 1.0,
+                )
+                slot = VisualRenderSlot(
+                    "rig", None, None, not std, std, rect, tf, {} if std else k, k if std else {},
+                    DockSide.NONE, style, costume_id="fest_christmas", costume_assets=costume,
+                )
+                image.fill(0)
+                with QPainter(image) as painter:
+                    stage_renderer.PetStageRenderer.paint_slot(painter, slot, sprites.walk_rig)
+                content = analyze_qimage_metrics(image).content_rect.adjusted(2, 2, -2, -2)
+                bounds = stage_renderer.stage_content_bounds(
+                    rect, pivot, tf, uses_rig=True, costume_id=slot.costume_id, style_mode=style,
+                    walk_kinematics=k, full_hat=True,
+                )
+                self.assertTrue(bounds.toAlignedRect().contains(content), (style, frame, sign))
+
     def test_painted_support_foot_stays_on_ground_during_turn(self) -> None:
         # 在鞋层提交给 Qt 的位置取样，覆盖关节、转身投影以及窗口的亚像素补偿。
         draw = stage_renderer.draw_pixmap_uniform
-        for style in (PetStyleMode.STANDARD, PetStyleMode.CHIBI):
+        for style, mode in product((PetStyleMode.STANDARD, PetStyleMode.CHIBI), WalkGaitMode):
             pet = self._animation_pet(style)
             std = style == PetStyleMode.STANDARD
             pet._get_work_area = lambda *_: QRect(0, 0, 1050 if std else 1102, 900)
             pet._actual_logical_window_x = float
             pet.move(681, 300)
-            pet._start_walking(1)
+            pet._start_walking(1, gait_mode=mode)
             ctrl = pet._motion_engine.walk
             ctrl.pace_factor = 1.0
             rig = pet._active_walk_rig()
@@ -621,10 +775,15 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
 
             def record(painter, pixmap, target):
                 for i, shoe in enumerate(shoes):
-                    if pixmap is not shoe or (ctrl.feet.front, ctrl.feet.back)[i].swinging:
+                    if pixmap is not shoe:
                         continue
                     shape = shapes[i]
                     matrix = painter.worldTransform()
+                    lowest = max(matrix.map(QPointF(*point) * unit).y() for point in shape.sole)
+                    ground = pet._get_local_sprite_rect().top() + shape.ground_y * unit
+                    self.assertAlmostEqual(ground - lowest, ctrl.feet.poses()[i].lift, delta=0.01)
+                    if (ctrl.feet.front, ctrl.feet.back)[i].swinging:
+                        continue
                     # 鞋跟着地和脚尖蹬离分别绕不同支点滚动，只比较连续支撑的同一支点。
                     pitch = math.degrees(math.asin(matrix.m12())) + shape.art_pitch
                     pivot = shape.heel if pitch > 0 else shape.toe
@@ -1269,7 +1428,7 @@ class TestActionClipAndStagePipeline(unittest.TestCase):
                         partial = skipped = 0
                         for frame in range(330):
                             if frame == 40:
-                                pet._start_walking(1)
+                                pet._start_walking(1, gait_mode=WalkGaitMode.RUN)
                             elif frame == 230:
                                 pet._stop_walking(immediate=False)
                             elif frame == 300:

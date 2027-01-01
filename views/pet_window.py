@@ -117,6 +117,7 @@ from services.stage_renderer import (
     stage_content_bounds,
 )
 from services.system_monitor_service import SystemMetrics, SystemMonitorService
+from services.walk_gait import WalkGaitMode, choose_gait_mode
 from services.win32_ipc import (
     align_delay_to_refresh,
     begin_high_res_timer,
@@ -2866,6 +2867,7 @@ class PetWindow(QWidget):
             if not walk_ctrl.is_active:
                 walk_ctrl.start(
                     self._walk_dir,
+                    gait_mode=walk_ctrl.gait_mode,
                     x=cur_walk_x,
                     min_x=min_left,
                     max_x=max_left,
@@ -3481,19 +3483,25 @@ class PetWindow(QWidget):
         if self._ai_timer.isActive():
             self._ai_timer.start()
 
-    def _start_walking(self, direction: Optional[int] = None) -> None:
-        """统一进入速度锁定漫步：靠近屏幕边缘时自动朝开阔侧迈步并平滑起跑。"""
+    def _start_walking(
+        self, direction: Optional[int] = None, *, gait_mode: Optional[WalkGaitMode] = None,
+    ) -> None:
+        """自主漫步和闲聊共用出发入口，显式指定步态时跳过抽取。"""
         _, _, min_x, max_x, _, _ = self._visible_sprite_work_bounds()
         min_left = min_x + 8.0
         max_left = max_x - 8.0
         if max_left < min_left:
             min_left = max_left = (min_x + max_x) * 0.5
-        chosen = self._motion_engine.walk.start(
+        walk = self._motion_engine.walk
+        walk.set_style(self._settings.style_mode == PetStyleMode.STANDARD)
+        x = self._walk_pos_x if walk.is_active and self._walk_pos_x is not None else float(self.x())
+        chosen = walk.start(
             direction,
-            x=float(self.x()),
+            x=x,
             min_x=min_left,
             max_x=max_left,
             scale=self._effective_scale(),
+            gait_mode=choose_gait_mode() if gait_mode is None else gait_mode,
         )
         self._override_pose = None
         self._override_is_autonomous = False
@@ -3502,7 +3510,7 @@ class PetWindow(QWidget):
         self._is_sleeping = False
         self._is_walking = True
         self._walk_dir = chosen
-        self._walk_pos_x = float(self.x())
+        self._walk_pos_x = x
         self._current_state = PetState.RUNNING
         self._refresh_sprite_visual()
         self._update_sprite_transforms()

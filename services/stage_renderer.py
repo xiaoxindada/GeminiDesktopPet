@@ -587,10 +587,13 @@ def stage_content_bounds(
 ) -> QRectF:
     """角色在舞台上实际可能着色的范围，用于只重绘该区域。"""
     rect = QRectF(sprite_rect)
+    standard = style_mode == PetStyleMode.STANDARD
     if uses_rig:
-        # 摆臂、迈步与头发尾巴会伸出立绘矩形，按身高预留余量
-        reach = rect.height() * 0.30
-        rect.adjust(-reach, -reach * 0.25, reach, reach * 0.25)
+        # 先在朝左的原画坐标中包住前摆袖口和后扬尾尖，随后连同留白一起镜像。
+        # 无骨架快照的淡出槽也要覆盖腾空、头部前倾和帽檐。
+        h = rect.height()
+        front, back = (0.29, 0.42) if standard else (0.15, 0.18)
+        rect.adjust(-front * h, -0.14 * h, back * h, 0.05 * h)
     matrix = QTransform()
     matrix.translate(pivot[0] + transform.trans_x, pivot[1] + transform.trans_y)
     matrix.rotate(transform.angle)
@@ -598,14 +601,13 @@ def stage_content_bounds(
     matrix.translate(-pivot[0], -pivot[1])
     bounds = matrix.mapRect(rect)
     full_hat = full_hat or costume_id == "fest_christmas"
-    if uses_rig and full_hat:
-        standard = style_mode == PetStyleMode.STANDARD
+    if uses_rig and (full_hat or costume_id != "default"):
         unit = sprite_rect.height() / (STD_ART_SIZE if standard else CHIBI_ART_SIZE)[1]
         torso = QTransform(matrix)
         torso.translate(*_walk_origin(sprite_rect, unit, standard=standard))
         if walk_kinematics:
             _transform_torso(torso, unit, walk_kinematics, standard=standard)
-        x, y, angle, target = _walk_hat(unit, standard=standard, full_hat=True)
+        x, y, angle, target = _walk_hat(unit, standard=standard, full_hat=full_hat)
         bounds = bounds.united(_part_transform(torso, x, y, angle).mapRect(target))
     elif costume_id != "default" and not uses_rig and docked_side == DockSide.NONE:
         for _, x, y, angle, target in _wearable_rects(sprite_rect, style_mode, visual_state, full_hat=full_hat):
@@ -659,7 +661,7 @@ def _transform_torso(
         pelvis_x = (STD_HIP[0] if standard else CHIBI_PELVIS_X) * unit + dx
         painter.translate(pelvis_x * (1.0 - width), 0.0)
         painter.scale(width, 1.0)
-    pivot = (118.0, 500.0) if standard else (266.0, 358.0)
+    pivot = STD_HIP if standard else (CHIBI_PELVIS_X, CHIBI_HIP_L[1])
     _rotate_about(painter, pivot, unit, k["body_rot"], dx, k["body_ty"])
 
 
@@ -1025,8 +1027,11 @@ class PetStageRenderer:
             # 沿腿轴向轻微伸缩，使单段短腿也能准确够到脚踝
             axis = math.degrees(math.atan2(hip[0] - ankle[0], ankle[1] - hip[1]))
             painter.save()
-            inset = k["hip_inset"] if side == "l" else -k["hip_inset"]
-            painter.translate((hip[0] + inset) * unit + k["body_tx"], hip[1] * unit + k["body_ty"])
+            sign = 1 if side == "l" else -1
+            painter.translate(
+                (hip[0] + sign * k["hip_inset"]) * unit + k["body_tx"],
+                (hip[1] + sign * k.get("hip_drop", 0.0)) * unit + k["body_ty"],
+            )
             painter.rotate(k[f"leg_{side}_rot"] + axis)
             painter.scale(1.0, k[f"leg_{side}_len"])
             painter.rotate(-axis)
@@ -1049,6 +1054,9 @@ class PetStageRenderer:
         _rotate_about(painter, (360.0, 480.0), unit, k["tail_rot"])
         draw_pixmap_bent(painter, rig.chibi_tail, art, unit, 365.0, _wave_from(k, "tail"), horizontal=True)
         painter.restore()
+        # 远侧小臂的斜切口在大幅后摆时也需藏在躯干后面。
+        inset = k.get("arm_l_inset", 0.0)
+        painter.translate((inset + max(0.0, -k["arm_l_rot"]) * 0.24) * unit, inset * 0.15 * unit)
         draw_arm(rig.chibi_arm_l, (180.4, 325.3), k["arm_l_rot"])
         painter.restore()
 
@@ -1112,9 +1120,12 @@ class PetStageRenderer:
 
         def draw_arm(arm: Optional[QPixmap], side: str, shoulder_dx: float) -> None:
             flow = k[f"{side}_arm_flow"]
+            angle = k[f"{side}_arm_rot"]
+            # 前摆时把袖顶切边收进原画肩窝，静止时保留原挂点。
+            tuck = 5.0 * max(0.0, math.sin(math.radians(angle))) ** 2
             painter.save()
-            painter.translate(shoulder_dx * unit, 0.0)
-            _rotate_about(painter, (117.0, 236.0), unit, k[f"{side}_arm_rot"])
+            painter.translate((shoulder_dx - tuck) * unit, 0.0)
+            _rotate_about(painter, (117.0, 236.0), unit, angle)
             draw_pixmap_bent(painter, arm, art, unit, 300.0, lambda t: flow * t**1.6)
             painter.restore()
 

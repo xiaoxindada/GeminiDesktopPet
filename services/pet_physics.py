@@ -16,11 +16,13 @@ from typing import Optional
 from models.pet_settings import DockSide
 from models.pet_state import PetState
 from services.walk_gait import (
-    CHIBI_GAIT,
-    STD_GAIT,
+    CHIBI_GAIT as CHIBI_GAIT,
+    STD_GAIT as STD_GAIT,
     FootPlanner,
+    WalkGaitMode,
     compute_chibi_walk_kinematics,
     compute_std_walk_kinematics,
+    gait_profile,
 )
 
 
@@ -689,17 +691,21 @@ class TransformDamper:
 # ==================== Walk Locomotion & Grounded Gait Kinematics ====================
 
 # 行走加减速与转身参数（1.0x 缩放基准值；巡航速度与步幅见 walk_gait.GaitProfile）
-WALK_ACCEL_PX_S2 = 250.0
-WALK_DECEL_PX_S2 = 270.0
-WALK_TURN_DECEL_PX_S2 = 390.0
+WALK_ACCEL_PX_S2 = 295.0
+WALK_DECEL_PX_S2 = 340.0
+WALK_TURN_DECEL_PX_S2 = 465.0
+RUN_ACCEL_PX_S2 = 510.0
+RUN_DECEL_PX_S2 = 600.0
+RUN_TURN_DECEL_PX_S2 = 790.0
 WALK_START_SPEED = 12.0
 WALK_EDGE_LOOKAHEAD_PX = 14.0
+RUN_EDGE_LOOKAHEAD_PX = 29.0
 # 转身：减速到该速度即开始转体，剩余并脚动作与转体前半程重叠，中途不停顿
 WALK_TURN_FLIP_SPEED = 46.0
+RUN_TURN_FLIP_SPEED = 76.0
 WALK_TURN_FLIP_SEC = 0.26
 WALK_TURN_MIN_WIDTH = 0.10
 WALK_TURN_SETTLE_CADENCE = 2.4
-WALK_STOP_LIMIT_SEC = 1.6
 # 侧面步行骨架与正面待机立绘互换时，用一次短促侧转衔接，避免硬切
 WALK_POSE_SWAP_SEC = 0.12
 WALK_POSE_SWAP_WIDTH = 0.55
@@ -734,6 +740,9 @@ class WalkLocomotionController:
 
     def __init__(self) -> None:
         self.state = WalkLocomotionState.IDLE
+        self.gait_mode = WalkGaitMode.WALK
+        self.run_blend = 0.0
+        self._is_standard = True
         self.direction = 1
         self.velocity_x = 0.0
         self.gait_blend = 0.0
@@ -742,7 +751,6 @@ class WalkLocomotionController:
         self.pace_factor = 1.0
         self.feet = FootPlanner()
         self._pending_turn_dir = 1
-        self._settle_elapsed = 0.0
         self._settle_decel: Optional[float] = None
         self._flip_elapsed: Optional[float] = None
         self._exit_elapsed: Optional[float] = None
@@ -768,6 +776,11 @@ class WalkLocomotionController:
         progress = clamp(self._flip_elapsed / WALK_TURN_FLIP_SEC, 0.0, 1.0)
         return max(WALK_TURN_MIN_WIDTH, abs(math.cos(math.pi * progress)))
 
+    def set_style(self, is_standard: bool) -> None:
+        """物理帧与菜单切换画风时的即时重绘共用同一套步态。"""
+        self._is_standard = is_standard
+        self.feet.switch_profile(gait_profile(is_standard, self.gait_mode))
+
     def start(
         self,
         direction: Optional[int] = None,
@@ -777,9 +790,12 @@ class WalkLocomotionController:
         max_x: float = 1000.0,
         scale: float = 1.0,
         pace_factor: Optional[float] = None,
+        gait_mode: Optional[WalkGaitMode] = None,
     ) -> int:
         """进入行走态：靠近屏幕边缘时优先朝开阔方向迈步；行走中改变方向则先转身。"""
         s = max(0.4, float(scale))
+        self.gait_mode = WalkGaitMode.WALK if gait_mode is None else WalkGaitMode(gait_mode)
+        self.set_style(self._is_standard)
         edge_margin = 95.0 * s
         if direction in (-1, 1):
             chosen_dir = int(direction)
@@ -800,6 +816,7 @@ class WalkLocomotionController:
         )
         if self.state == WalkLocomotionState.IDLE:
             self.direction = chosen_dir
+            self.run_blend = float(self.gait_mode == WalkGaitMode.RUN)
             self.gait_blend = 0.0
             self.finished_gracefully = False
             self._begin_stride(s)
@@ -813,9 +830,9 @@ class WalkLocomotionController:
     def request_stop(self) -> None:
         """请求自然收步停下（用于自主漫步结束）：刹车并把后脚收拢后再切回待机。"""
         if self.state in (WalkLocomotionState.WALKING, WalkLocomotionState.TURNING):
+            if self.state == WalkLocomotionState.WALKING:
+                self._settle_decel = None
             self.state = WalkLocomotionState.STOPPING
-            self._settle_elapsed = 0.0
-            self._settle_decel = None
 
     def cancel(self) -> None:
         """用户点击/拖拽/切换动作时立刻终止行走并清零速度。"""
@@ -839,7 +856,7 @@ class WalkLocomotionController:
         self.state = WalkLocomotionState.TURNING
         self._pending_turn_dir = new_direction
         self._exit_elapsed = None
-        self._settle_elapsed = 0.0
+        self._flip_elapsed = None
         self._settle_decel = None
 
     def _brake(self, base_decel: float, scale: float, room: float, dt: float) -> float:
@@ -848,8 +865,10 @@ class WalkLocomotionController:
             decel = base_decel
             ahead = self.feet.committed_ahead
             if ahead is not None:
-                decel = clamp(self.velocity_x**2 / (2.0 * ahead * scale), base_decel * 0.55, base_decel * 1.7)
-            self._settle_decel = max(decel, self.velocity_x**2 / (2.0 * max(1.0, room)))
+                decel = clamp(self.velocity_x**2 / (2.0 * ahead * scale), base_decel * 0.70, base_decel * 1.30)
+            self._settle_decel = decel
+        # 窗口缩放或工作区收窄时，制动终点仍须位于可用区内。
+        self._settle_decel = max(self._settle_decel, self.velocity_x**2 / (2.0 * max(0.01, room)))
         decel = self._settle_decel
         drop = decel * dt
         if abs(self.velocity_x) <= drop:
@@ -876,10 +895,16 @@ class WalkLocomotionController:
             self.cancel()
             return WalkStepResult(x, 0.0, self.direction, self.stride_phase, False)
 
-        profile = STD_GAIT if is_standard else CHIBI_GAIT
-        self.feet.switch_profile(profile)
+        self.set_style(is_standard)
+        profile = self.feet.profile
+        running = self.gait_mode == WalkGaitMode.RUN
+        self.run_blend = damp_exp(self.run_blend, float(running), 13.0, step_dt)
         base_speed = profile.cruise_speed * s * self.pace_factor
-        turn_decel = WALK_TURN_DECEL_PX_S2 * s
+        accel = (RUN_ACCEL_PX_S2 if running else WALK_ACCEL_PX_S2) * s
+        decel = (RUN_DECEL_PX_S2 if running else WALK_DECEL_PX_S2) * s
+        turn_decel = (RUN_TURN_DECEL_PX_S2 if running else WALK_TURN_DECEL_PX_S2) * s
+        lookahead = (RUN_EDGE_LOOKAHEAD_PX if running else WALK_EDGE_LOOKAHEAD_PX) * s
+        flip_speed = (RUN_TURN_FLIP_SPEED if running else WALK_TURN_FLIP_SPEED) * s
         # 换画风或工作区缩小时，窗口被夹回屏内的位移不属于这一步的行程。
         start_x = next_x = clamp(float(x), min_x, max_x)
         room = (max_x - next_x) if self.direction > 0 else (next_x - min_x)
@@ -896,31 +921,37 @@ class WalkLocomotionController:
         if self.state == WalkLocomotionState.WALKING:
             target_vx = float(self.direction) * base_speed * clamp(move_window_scale, 0.0, 1.0)
             speeding_up = abs(target_vx) >= abs(self.velocity_x)
-            max_dv = (WALK_ACCEL_PX_S2 if speeding_up else WALK_DECEL_PX_S2) * s * step_dt
-            self.velocity_x += clamp(target_vx - self.velocity_x, -max_dv, max_dv)
-            # 预判屏幕边界：提前刹车并脚，再转身折返
-            brake_dist = self.velocity_x**2 / (2.0 * turn_decel) + WALK_EDGE_LOOKAHEAD_PX * s
-            if room <= brake_dist:
+            max_dv = (accel if speeding_up else decel) * step_dt
+            proposed = self.velocity_x + clamp(target_vx - self.velocity_x, -max_dv, max_dv)
+            # 预判下一帧的剩余距离，触边帧不能同时加速和制动。
+            brake_dist = proposed**2 / (2.0 * turn_decel) + lookahead
+            if room <= brake_dist + abs(proposed) * step_dt:
                 self._begin_turn(-self.direction)
+            else:
+                self.velocity_x = proposed
 
         if self.state == WalkLocomotionState.TURNING:
             stop_decel = self._brake(turn_decel, s, room, step_dt)
             settle_cadence = WALK_TURN_SETTLE_CADENCE
-            self._settle_elapsed += step_dt
             if self._flip_elapsed is None:
-                if abs(self.velocity_x) <= WALK_TURN_FLIP_SPEED * s:
+                if abs(self.velocity_x) <= flip_speed:
                     self._flip_elapsed = 0.0
             elif self._flip_elapsed >= WALK_TURN_FLIP_SEC * 0.5:
-                # 投影最窄的一刻换向并迈出第一步，后半程与起步重叠，转身不停顿
-                self.direction = self._pending_turn_dir
-                self._begin_stride(s)
-                start_vx = self.velocity_x
-                stop_decel = None
+                # 腾空时不强制落脚。等支撑建立再交换左右落点，后半程与重新加速重叠。
+                self._flip_elapsed = WALK_TURN_FLIP_SEC * 0.5
+                if start_vx == 0.0 and not (self.feet.front.swinging or self.feet.back.swinging):
+                    self.direction = self._pending_turn_dir
+                    self._begin_stride(s)
+                    start_vx = self.velocity_x
+                    stop_decel = None
         elif self.state == WalkLocomotionState.STOPPING:
-            stop_decel = self._brake(WALK_DECEL_PX_S2 * s, s, room, step_dt)
-            self._settle_elapsed += step_dt
+            stop_decel = self._brake(decel, s, room, step_dt)
 
-        next_x = clamp(next_x + self.velocity_x * step_dt, min_x, max_x)
+        # 使用制动距离差做积分，最后一个不足整帧的子步也能精确停在规划落点。
+        travel = self.velocity_x * step_dt
+        if stop_decel is not None:
+            travel = self.direction * (start_vx**2 - self.velocity_x**2) / (2.0 * stop_decel)
+        next_x = clamp(next_x + travel, min_x, max_x)
         if next_x in (min_x, max_x) and (next_x == max_x) == (self.velocity_x > 0.0):
             self.velocity_x = 0.0
 
@@ -933,22 +964,22 @@ class WalkLocomotionController:
             speed_mag / s,
             stop_distance=None if stop_decel is None else speed_mag**2 / (2.0 * stop_decel) / s,
             settle_cadence=settle_cadence,
+            turning=self.state == WalkLocomotionState.TURNING,
         )
 
         self.speed_ratio = clamp(speed_mag / max(1.0, base_speed), 0.0, 1.25)
         if step_dt > 0.0:
-            accel = (self.velocity_x - start_vx) * facing / (step_dt * WALK_ACCEL_PX_S2 * s)
-            self.accel_ratio = clamp(accel, -1.6, 1.6)
+            self.accel_ratio = clamp((self.velocity_x - start_vx) * facing / (step_dt * accel), -1.6, 1.6)
         if self.state == WalkLocomotionState.WALKING:
             target_blend = clamp(0.40 + 0.60 * self.speed_ratio, 0.0, 1.0)
         else:
-            target_blend = 0.0 if self.feet.settled else max(0.35, self.speed_ratio * 0.9)
+            target_blend = self.speed_ratio * 0.9
         self.gait_blend = damp_exp(self.gait_blend, target_blend, 9.0, step_dt)
 
         if self.state == WalkLocomotionState.STOPPING and self.velocity_x == 0.0:
             if self._exit_elapsed is not None:
                 self._exit_elapsed += step_dt
-            elif self.feet.nearly_settled or self._settle_elapsed >= WALK_STOP_LIMIT_SEC:
+            elif self.feet.settled:
                 self._exit_elapsed = 0.0
             if self._exit_elapsed is not None and self._exit_elapsed >= WALK_POSE_SWAP_SEC:
                 self.cancel()
@@ -1303,20 +1334,21 @@ class PetMotionEngine:
         """由行走状态机的锁脚结果与惯性弹簧反解当前画风的骨架关节。"""
         walk = self.walk
         # 菜单切换形象会先以 dt=0 重绘，不能等下一次物理步进才更新步态。
-        walk.feet.switch_profile(STD_GAIT if state.use_std_walk_rig else CHIBI_GAIT)
+        walk.set_style(state.use_std_walk_rig)
         pose = (walk.stride_phase, state.scale, walk.gait_blend, walk.speed_ratio)
         feet = walk.feet.poses()
         drag, lean = self.walk_drag_spring.value, self.walk_lean_spring.value
         # 骨架只收窄上身，保留髋部宽度以免双腿脱节。脚底始终在未缩放的地面坐标系内。
         torso_width = max(0.5, width)
+        compute = compute_std_walk_kinematics if state.use_std_walk_rig else compute_chibi_walk_kinematics
+        frame = compute(
+            *pose, feet=feet, drag=drag, lean=lean, torso_width=torso_width,
+            gait_mode=walk.gait_mode, run_blend=walk.run_blend,
+        )
         if state.use_std_walk_rig:
-            self.std_kinematics = compute_std_walk_kinematics(
-                *pose, feet=feet, drag=drag, lean=lean, torso_width=torso_width
-            )
+            self.std_kinematics = frame
         else:
-            self.chibi_kinematics = compute_chibi_walk_kinematics(
-                *pose, feet=feet, drag=drag, lean=lean, torso_width=torso_width
-            )
+            self.chibi_kinematics = frame
 
     def evaluate(self, state: PoseMotionInput) -> TransformSnapshot:
         """根据当前业务姿态快照推进所有阻尼/弹簧/骨骼状态并返回最终渲染变换。"""
@@ -1492,7 +1524,8 @@ class PetMotionEngine:
             trans_y=ty,
             dt=state.dt,
             speed=damp_speed,
-            snap=state.snap,
+            # 锁脚已在骨架中求解，不能再叠加上一张立绘残留的呼吸缩放或倾斜。
+            snap=state.snap or uses_rig,
         )
 
         final_sx = damped.scale_x * impulse_sx * (1.0 if uses_rig else walk_width)
