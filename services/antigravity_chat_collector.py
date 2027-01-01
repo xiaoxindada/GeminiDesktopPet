@@ -151,6 +151,9 @@ class AntigravityChatCollector:
         # 仅追踪建基线后产生新写入的并发会话，避免把历史残留会话误判为工作中。
         self._known_stamps: dict[str, tuple[int, int, int, int]] = {}
         self._known_progress: dict[str, tuple[int, int]] = {}
+        # 记录各已知会话在建基线/上次绑定时的内容进度，防止外部触碰旧库 mtime 导致 _follow_newest 反复误切。
+        self._baseline_progress: dict[str, tuple[int, int]] = {}
+        self._baseline_tail: dict[str, tuple[str, str, str]] = {}
         self._peers: dict[str, _PeerSession] = {}
         self._working_sessions: set[str] = set()
         # 记录各会话最近一次确认存在运行步骤或写入变动的时间，用于无工作流程时自动退出。
@@ -181,17 +184,36 @@ class AntigravityChatCollector:
             wal = os.stat(path + "-wal")
         except OSError:
             wal = None
+        wal_size = wal.st_size if wal else 0
+        wal_mtime = wal.st_mtime_ns if (wal and wal_size > 0) else 0
         return (
             stat.st_mtime_ns,
             stat.st_size,
-            wal.st_mtime_ns if wal else 0,
-            wal.st_size if wal else 0,
+            wal_mtime,
+            wal_size,
         )
+
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return os.path.normcase(path)
+
+    def _record_baseline(
+        self,
+        path_str: str,
+        progress: tuple[int, int],
+        messages: Optional[list[SyncedMessage]] = None,
+    ) -> None:
+        key = self._path_key(path_str)
+        self._baseline_progress[key] = progress
+        if messages:
+            self._baseline_tail[key] = _signature(messages[-1:])[0]
 
     def _seed_known_stamps(self, primary_path: Optional[str] = None) -> None:
         """建基线时记录现有会话文件戳与行数，并纳管启动当下已有 RUNNING 步骤的并发会话。"""
         self._known_stamps.clear()
         self._known_progress.clear()
+        self._baseline_progress.clear()
+        self._baseline_tail.clear()
         for path in self._service.candidate_paths(12):
             path_str = str(path)
             stamp = self._read_stamp(path_str)
@@ -203,6 +225,7 @@ class AntigravityChatCollector:
             except (sqlite3.Error, OSError, ValueError):
                 continue
             self._known_progress[path_str] = (total, max_idx)
+            self._record_baseline(path_str, (total, max_idx))
             if path_str == primary_path or not has_running:
                 continue
             try:
@@ -245,6 +268,8 @@ class AntigravityChatCollector:
             self._snapshot = []
             self._known_stamps.clear()
             self._known_progress.clear()
+            self._baseline_progress.clear()
+            self._baseline_tail.clear()
             self._peers.clear()
             self._working_sessions.clear()
             self._session_active_at.clear()
@@ -294,6 +319,7 @@ class AntigravityChatCollector:
         self._stamp = stamp
         self._known_stamps[self._path] = stamp
         self._known_progress[self._path] = (cache.rows, cache.max_idx)
+        self._record_baseline(self._path, (cache.rows, cache.max_idx), conversation.messages)
         self._cache = cache
         self._publish(conversation)
 
@@ -407,6 +433,7 @@ class AntigravityChatCollector:
                 self._publish_working(completed=False)
                 continue
             self._peers.pop(path_str, None)
+            self._record_baseline(path_str, (cache.rows, cache.max_idx), conversation.messages)
             self._working_sessions.discard(peer.source_id)
             self._session_active_at.pop(peer.source_id, None)
             if not self._working_sessions:
@@ -472,6 +499,7 @@ class AntigravityChatCollector:
         self._known_stamps[self._path] = self._stamp
         if cache is not None:
             self._known_progress[self._path] = (cache.rows, cache.max_idx)
+            self._record_baseline(self._path, (cache.rows, cache.max_idx), conversation.messages)
         self._snapshot = _signature(conversation.messages)
         if switched:
             if _is_conversation_working(conversation):
@@ -496,15 +524,29 @@ class AntigravityChatCollector:
         )
 
     def _follow_newest(self) -> None:
-        """在 Antigravity 里新建对话后自动切到最新一份。"""
+        """在 Antigravity 里新建对话或切回旧对话发新消息后自动切换。"""
         newest = self._service.newest_path()
-        if newest is None or str(newest) == self._path:
+        if newest is None or self._path_key(str(newest)) == self._path_key(self._path or ""):
             return
         try:
             conversation, cache = AntigravityChatSyncService.read_incremental(newest)
         except (sqlite3.Error, OSError, ValueError):
             return
         if not conversation.messages:
+            return
+        newest_key = self._path_key(str(newest))
+        cur_prog = (cache.rows, cache.max_idx)
+        cur_tail = _signature(conversation.messages[-1:])[0]
+        prev_prog = self._baseline_progress.get(newest_key)
+        prev_tail = self._baseline_tail.get(newest_key)
+        # 已知历史会话在行数、末条内容与运行态均无变化时，仅因文件时间戳变动不得误切。
+        if (
+            prev_prog is not None
+            and cur_prog == prev_prog
+            and (prev_tail is None or cur_tail == prev_tail)
+            and not conversation.has_running_step
+        ):
+            self._baseline_tail[newest_key] = cur_tail
             return
         self._bind(conversation, switched=True, cache=cache)
 

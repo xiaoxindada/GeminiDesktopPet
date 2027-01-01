@@ -93,8 +93,34 @@ class TestAntigravityChatSync(unittest.TestCase):
             os.utime(wal, (now - 45, now - 45))
             self.assertIn(db, service.candidate_paths(12))
             wal.write_bytes(b"")
-            os.utime(wal, (now - 45, now - 45))
+            os.utime(wal, (now + 30, now + 30))
             self.assertNotIn(db, service.candidate_paths(12))
+            self.assertNotEqual(service.newest_path().name, db.name)
+
+    def test_closed_wal_db_probe_does_not_create_sidecars_or_bump_ranking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            closed_wal_db = root / "old_cli.db"
+            conn = sqlite3.connect(closed_wal_db)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(
+                    "create table steps (idx integer, step_type integer, status integer, metadata blob, step_payload blob)"
+                )
+                conn.execute("insert into steps values (0, 14, 3, ?, ?)", (b"", _user("你好")))
+                conn.commit()
+            finally:
+                conn.close()
+            old_ts = time.time() - 3600
+            os.utime(closed_wal_db, (old_ts, old_ts))
+
+            total, max_idx, has_running = AntigravityChatSyncService.probe_session_activity(closed_wal_db)
+            self.assertEqual((total, max_idx, has_running), (1, 0, False))
+            conv, cache = AntigravityChatSyncService.read_incremental(closed_wal_db)
+            self.assertEqual(cache.rows, 1)
+            self.assertEqual(conv.title, "你好")
+            self.assertFalse(Path(f"{closed_wal_db}-wal").exists())
+            self.assertFalse(Path(f"{closed_wal_db}-shm").exists())
 
     def test_extracts_messages_thinking_and_tool_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,6 +371,65 @@ class TestAntigravityChatCollector(unittest.TestCase):
             )
         self.assertTrue(status["status"]["switched"])
         self.assertEqual(status["status"]["title"], "新的会话")
+
+    def test_does_not_switch_to_stale_cli_session_when_only_mtime_or_empty_wal_changes(self) -> None:
+        cli_dir = Path(self._tmp.name) / "cli"
+        cli_dir.mkdir()
+        stale_cli = cli_dir / "old_cli.db"
+        conn = sqlite3.connect(stale_cli)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "create table steps (idx integer, step_type integer, status integer, metadata blob, step_payload blob)"
+            )
+            conn.execute("insert into steps values (0, 14, 3, ?, ?)", (b"", _user("你好")))
+            conn.commit()
+        finally:
+            conn.close()
+        old_ts = time.time() - 3600
+        os.utime(stale_cli, (old_ts, old_ts))
+
+        service = AntigravityChatSyncService((self.directory, cli_dir))
+        state = ChatSyncState()
+        collector = AntigravityChatCollector(
+            service, state, follow_interval=5, scan_interval=2, clock=lambda: 0.0
+        )
+        primary = service.latest_conversation()
+        assert primary is not None
+        self.assertEqual(primary.db_path, self.path)
+        collector.watch(primary)
+        baseline = state.counters()
+
+        # 周期穿透探测后不得给旧 CLI 库生成空 WAL，也不得误切过去。
+        for _ in range(15):
+            collector.poll()
+        self.assertFalse(Path(f"{stale_cli}-wal").exists())
+        changes = dict(state.take_since(baseline))
+        self.assertNotIn("status", changes)
+
+        # 即使外部进程触碰了旧 CLI 库的 mtime（无新消息、无运行中步骤），也不应误切。
+        future = time.time() + 120
+        os.utime(stale_cli, (future, future))
+        for _ in range(5):
+            collector.poll()
+        changes = dict(state.take_since(baseline))
+        self.assertNotIn("status", changes)
+
+        # 真正向该 CLI 会话追加新消息后，应立即正常切换过去。
+        conn = sqlite3.connect(stale_cli)
+        try:
+            conn.execute("insert into steps values (1, 14, 3, ?, ?)", (b"", _user("继续 CLI 任务")))
+            conn.commit()
+        finally:
+            conn.close()
+        future2 = time.time() + 180
+        os.utime(stale_cli, (future2, future2))
+        for _ in range(5):
+            collector.poll()
+        changes = dict(state.take_since(baseline))
+        self.assertIn("status", changes)
+        self.assertTrue(changes["status"]["switched"])
+        self.assertEqual(changes["status"]["source_id"], "old_cli")
 
     def test_ui_reads_never_wait_for_collector_scan(self) -> None:
         """后台采集长时间持锁扫描目录时，界面线程读取状态必须立即返回，否则会整帧卡住。"""

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 from typing import Iterator, Optional
+from urllib.parse import quote
 
 from services.app_logger import AppLogger
 
@@ -27,6 +28,25 @@ _STOPPED_STEP_STATUSES = (4, 6)
 _MAX_CATCHUP_STEPS = 64
 # 只读连接的等锁上限：采集跑在界面线程里，宁可这一拍读不到也不能卡住界面。
 _READ_TIMEOUT = 0.5
+
+
+def _is_wal_header(path: Path) -> bool:
+    """检查 SQLite 文件头 18/19 字节是否为 WAL 模式（2, 2），避免打开已关闭的 WAL 库产生空边车文件。"""
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(20)
+        return len(header) >= 20 and header[18] == 2 and header[19] == 2
+    except OSError:
+        return False
+
+
+def _open_readonly_connection(path: Path, *, timeout: float) -> sqlite3.Connection:
+    """以只读方式打开会话库；已关闭且无 -wal 的 WAL 库附加 immutable=1，防止读探测在磁盘生成空 -wal/-shm。"""
+    encoded = quote(path.as_posix(), safe="/:")
+    uri = f"file:{encoded}?mode=ro"
+    if not os.path.exists(f"{path}-wal") and _is_wal_header(path):
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
 
 
 @dataclass(frozen=True)
@@ -369,7 +389,7 @@ class AntigravityChatSyncService:
             size = size or stat.st_size
         except OSError:
             pass
-        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=_READ_TIMEOUT)
+        connection = _open_readonly_connection(path, timeout=_READ_TIMEOUT)
         try:
             rows, has_running, has_status_col = _query_steps(connection)
         finally:
@@ -407,7 +427,7 @@ class AntigravityChatSyncService:
             size = size or stat.st_size
         except OSError:
             pass
-        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=_READ_TIMEOUT)
+        connection = _open_readonly_connection(path, timeout=_READ_TIMEOUT)
         try:
             total, max_idx = connection.execute("select count(*), max(idx) from steps").fetchone()
             total = int(total or 0)
@@ -470,9 +490,7 @@ class AntigravityChatSyncService:
     @staticmethod
     def probe_session_activity(path: Path) -> tuple[int, int, bool]:
         """轻量探测会话库的 (总行数, 最大 idx, 是否存在活跃运行步骤)，绕过 NTFS WAL stat 缓存。"""
-        connection = sqlite3.connect(
-            f"file:{path.as_posix()}?mode=ro", uri=True, timeout=0.05
-        )
+        connection = _open_readonly_connection(path, timeout=0.05)
         try:
             total, max_idx = connection.execute(
                 "select count(*), max(idx) from steps"
@@ -517,8 +535,10 @@ class AntigravityChatSyncService:
                 if wal_entry is not None:
                     try:
                         wal = os.stat(wal_entry.path)
-                        mtime_ns = max(mtime_ns, wal.st_mtime_ns)
                         wal_size = wal.st_size
+                        # 空 -wal 不含任何未提交帧（常见于只读打开或 checkpoint 残留），不能把旧会话抬成最新活跃。
+                        if wal_size > 0:
+                            mtime_ns = max(mtime_ns, wal.st_mtime_ns)
                     except OSError:
                         pass
                 ranked.append((mtime_ns, size + wal_size, entry.path, wal_size))
