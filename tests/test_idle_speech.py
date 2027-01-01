@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 from models.character_lore import (
     BUILTIN_PRESETS,
     DEFAULT_LINES,
+    MANUAL_ONLY_BRISTLE_STATES,
     CharacterLore,
 )
 from models.character_profile import CharacterProfile
@@ -64,13 +65,20 @@ def test_character_lore_match_pose_and_pick_idle_speech() -> None:
             PetState.PROUD,
             PetState.LISTENING,
             PetState.READING,
-            PetState.PUFFED,
+            None,
             PetState.ASKING,
             PetState.FLOAT,
         ]
         for line, expected in zip(DEFAULT_LINES["chatter"], expected_chatter):
             matched = CharacterLore.match_pose_for_line("chatter", line)
-            assert matched == expected
+            assert matched not in MANUAL_ONLY_BRISTLE_STATES
+            if expected is not None:
+                assert matched == expected
+
+        # 炸毛系列动作禁止经由台词匹配或随机闲聊自动触发
+        for cat in ("annoyed", "puffed", "redhot", "dizzy", "sulk", "coaxed", "forgiven"):
+            assert CharacterLore.match_pose_for_line(cat, "哼，要炸毛生气了！") not in MANUAL_ONLY_BRISTLE_STATES
+        assert CharacterLore.match_pose_for_line("idle", "哼，本喵的尾巴才没有为你摇呢！") == PetState.IDLE3
 
         assert "edge" not in DEFAULT_LINES
         rng = random.Random(42)
@@ -104,6 +112,7 @@ def test_character_lore_match_pose_and_pick_idle_speech() -> None:
                 rng=rng,
             )
             assert pose not in edge_states
+            assert pose not in MANUAL_ONLY_BRISTLE_STATES
             assert pose != PetState.RUNNING
             assert line != prev_line
             assert pose != prev_pose

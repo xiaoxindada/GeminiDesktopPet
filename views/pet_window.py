@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
 
 from models.character_lore import (
     COSTUME_OPTIONS,
+    MANUAL_ONLY_BRISTLE_STATES,
     CharacterLore,
     get_costume_option,
     resolve_active_costume_id,
@@ -761,7 +762,7 @@ class PetWindow(QWidget):
         self._override_is_autonomous = False
         # 区分反重力同步联动动作与交互动作，避免同步动作污染连戳/摇晃或误回收正常动作
         self._override_is_sync = False
-        # 仅烦恼/鼓嘴/炸毛/眩晕/生气(5秒)播放期锁定，避免随机闲聊命中 PUFFED 误锁交互
+        # 仅烦恼/鼓嘴/炸毛/眩晕/生气(5秒)手动交互播放期锁定不可中断
         self._override_locked = False
         # 炸毛（REDHOT）或眩晕（DIZZY）结束后衔接闹脾气（SULK）的待续标志
         self._pending_sulk_after_pose = False
@@ -3571,6 +3572,8 @@ class PetWindow(QWidget):
         duration_sec: float = 4.2,
     ) -> None:
         """设置持续到下一次自动决策的闲置动作，避免动作切换间隙闪回默认待机。"""
+        if state in MANUAL_ONLY_BRISTLE_STATES:
+            state = PetState.IDLE2
         self._stop_walking(immediate=True)
         self._is_sleeping = False
         self._override_pose = state

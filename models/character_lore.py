@@ -244,10 +244,22 @@ _IDLE_DIRECT_CATEGORIES: tuple[tuple[str, PetState], ...] = (
 )
 _IDLE_DIRECT_CATEGORY_MAP: dict[str, PetState] = dict(_IDLE_DIRECT_CATEGORIES)
 
+# 炸毛交互系列动作仅允许手动交互触发（连戳/摇晃/松手眩晕/闹脾气与安抚），禁止自动闲聊或定时动作命中
+MANUAL_ONLY_BRISTLE_STATES: frozenset[PetState] = frozenset(
+    {
+        PetState.ANNOYED,
+        PetState.PUFFED,
+        PetState.REDHOT,
+        PetState.DIZZY,
+        PetState.SULK,
+        PetState.COAXED,
+        PetState.FORGIVEN,
+    }
+)
+
 # 为 chatter / idle 等综合分类台词按语义关键词匹配对应动作
 _LINE_POSE_KEYWORDS: tuple[tuple[tuple[str, ...], PetState], ...] = (
     (("反重力", "悬浮", "飘"), PetState.FLOAT),
-    (("炸毛", "生气", "快晃", "乱戳", "哼"), PetState.PUFFED),
     (("伸懒腰", "伸展", "拉伸"), PetState.STRETCH),
     (("哈欠", "困", "眨眨眼"), PetState.YAWN),
     (("雷达", "天线", "电波", "听着"), PetState.LISTENING),
@@ -742,7 +754,11 @@ class CharacterLore:
             return direct
         if cat not in ("idle", "chatter"):
             parsed = PetState.from_sprite_key(cat)
-            if parsed is not None and not parsed.value.startswith("edge_"):
+            if (
+                parsed is not None
+                and not parsed.value.startswith("edge_")
+                and parsed not in MANUAL_ONLY_BRISTLE_STATES
+            ):
                 return parsed
 
         text = (line or "").strip()
