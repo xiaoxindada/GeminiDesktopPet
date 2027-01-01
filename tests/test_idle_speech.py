@@ -286,3 +286,41 @@ def test_empty_text_cannot_reveal_bubble_or_replace_chat_reply(pet) -> None:
     pet._close_bubble_click()
     pet._on_chat_reply_ready(ChatReply("  "))
     assert not pet._speech_bubble.isVisible()
+
+
+def test_unfinished_actions_and_walking_are_not_interrupted_by_idle_timers(pet) -> None:
+    pet._suppress_loaded_default_greeting = True
+    pet._settings.auto_walk = True
+    pet.show()
+    QApplication.processEvents()
+
+    # 1. 行走/跑步期间，闲聊定时器、未满步长的 AI 节拍、系统监控与悬停经过均不得中断当前步态
+    pet._start_walking(1)
+    assert pet._is_walking
+    assert not pet._can_trigger_idle_speech()
+    assert pet._effective_ai_interval_ms() >= 4500
+
+    # 步长尚未结束时，提前触发 _ai_timer_tick 不应提前进入收步
+    pet._ai_timer_tick()
+    assert pet._is_walking
+    assert pet._motion_engine.walk.state.value == "walking"
+
+    # 步长结束后，_ai_timer_tick 触发平滑收步；收步途中再次触发也不会硬切
+    pet._walk_until_mono = time.monotonic() - 0.1
+    pet._ai_timer_tick()
+    assert pet._is_walking
+    assert pet._motion_engine.walk.state.value == "stopping"
+    assert not pet._can_trigger_idle_speech()
+
+    # 2. 自主动作在未播完最低停留时长前，闲聊定时器与 AI 节拍均不得抢切下一个动作
+    pet._stop_walking(immediate=True)
+    pet._set_autonomous_pose(PetState.STRETCH, duration_sec=4.5)
+    assert pet._override_pose == PetState.STRETCH
+    assert not pet._can_trigger_idle_speech()
+    pet._ai_timer_tick()
+    assert pet._override_pose == PetState.STRETCH
+
+    # 播完最低停留时长后，才允许进入下一个自主动作或闲聊
+    pet._autonomous_pose_until_mono = time.monotonic() - 0.1
+    pet._post_action_cooldown_until_mono = 0.0
+    assert pet._can_trigger_idle_speech()
