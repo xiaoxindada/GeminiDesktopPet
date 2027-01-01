@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from PySide6.QtCore import QPointF
@@ -23,6 +23,7 @@ from models.pet_state import PetState
 from services.character_profile_service import CharacterProfileService
 from services.gemini_chat_service import ChatReply, GeminiChatService
 from services.sprite_manager import SpriteManager
+from services.walk_gait import WalkGaitMode
 from views.character_editor_window import CharacterEditorWindow
 from views.pet_window import PetWindow
 
@@ -324,3 +325,12 @@ def test_unfinished_actions_and_walking_are_not_interrupted_by_idle_timers(pet) 
     pet._autonomous_pose_until_mono = time.monotonic() - 0.1
     pet._post_action_cooldown_until_mono = 0.0
     assert pet._can_trigger_idle_speech()
+
+    # 3. 触发「冲呀！」台词时必须固定进入跑步步态，不受随机步态抽取影响
+    with (
+        patch.object(CharacterLore, "pick_idle_speech", return_value=("冲呀！", PetState.RUNNING)),
+        patch("views.pet_window.choose_gait_mode", return_value=WalkGaitMode.WALK),
+    ):
+        assert pet._trigger_idle_speech()
+    assert pet._is_walking
+    assert pet._motion_engine.walk.gait_mode == WalkGaitMode.RUN

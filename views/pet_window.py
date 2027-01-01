@@ -3736,7 +3736,9 @@ class PetWindow(QWidget):
         bubble_msg = line if self._settings.show_speech_bubble else None
 
         if pose == PetState.RUNNING:
-            self._start_walking()
+            # 「冲呀」类台词固定绑定跑步步态，避免喊着冲呀却慢走
+            gait_mode = WalkGaitMode.RUN if "冲呀" in line else None
+            self._start_walking(gait_mode=gait_mode)
             if bubble_msg:
                 self.show_bubble(bubble_msg, prof.bubble_duration_sec)
         else:
