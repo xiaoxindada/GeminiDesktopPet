@@ -35,7 +35,7 @@ def get_bundled_resource_dir() -> str:
     return str(base)
 
 
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.5.4"
 
 
 class AppVersion:
