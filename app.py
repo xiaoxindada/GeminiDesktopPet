@@ -379,7 +379,7 @@ class PetApplicationCoordinator(QObject):
         actual = SettingsService.is_startup_enabled()
         self._sync_all_views_from_settings()
         if not ok:
-            AppLogger.warn(f"[App] set_startup_enabled({enabled}) failed; current={actual}")
+            AppLogger.warn("App", f"设置开机自启失败：期望={bool(enabled)}，当前={actual}")
             if self._pet.isVisible():
                 self._pet.show_bubble(
                     "Windows 开机自动启动设置失败，请检查启动目录权限或安全软件拦截喵～",
@@ -506,7 +506,7 @@ class PetApplicationCoordinator(QObject):
                 self._settings_win.select_page_by_key(page)
             self._show_and_focus(self._settings_win)
         except Exception as exc:
-            AppLogger.error(f"[App] open settings window failed: {exc}")
+            AppLogger.error("App", "打开设置窗口失败", exc)
 
     def open_update_window(self) -> None:
         if self._update_win is None:

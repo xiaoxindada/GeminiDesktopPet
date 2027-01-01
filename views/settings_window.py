@@ -1769,7 +1769,7 @@ class SettingsWindow(QWidget):
             self._cancel_appearance_preview()
             self._dirty = True
             self._discard_btn.setEnabled(True)
-            AppLogger.error("[Settings] save failed", exc)
+            AppLogger.error("Settings", "保存设置失败", exc)
             err_msg = str(exc).strip() or type(exc).__name__
             self._set_feedback(f"❌ 保存失败：{err_msg}", kind="error")
             return False
@@ -1961,7 +1961,7 @@ class SettingsWindow(QWidget):
             self._settings_service.save(s)
         except Exception as exc:
             vars(self._settings).update(snapshot)
-            AppLogger.error("[Settings] clear api config failed", exc)
+            AppLogger.error("Settings", "清空 API 配置失败", exc)
             err_msg = str(exc).strip() or type(exc).__name__
             self._set_feedback(f"❌ 清空 {provider_label} 设置失败：{err_msg}", kind="error")
             return False
@@ -2032,7 +2032,7 @@ class SettingsWindow(QWidget):
             watch_on = AppFollowService.is_follow_watcher_running()
             run_on = AppFollowService.is_follow_watcher_run_enabled()
         except Exception as exc:
-            AppLogger.warn(f"[Settings] refresh follow badges failed: {exc}")
+            AppLogger.warn("Settings", f"刷新联动状态失败：{exc}")
             return
 
         self._ag_badge.setText(f"Antigravity: {'运行中 ✦' if ag_on else '未运行'}")
