@@ -157,15 +157,6 @@ class AntigravityChatCollector:
         self._session_active_at: dict[str, float] = {}
         self._published_working: Optional[tuple[str, ...]] = None
         self._shown: dict[tuple[str, str], float] = {}
-        self._last_replace_log = 0.0
-        self._last_error_log = 0.0
-
-    @property
-    def stats(self) -> str:
-        """诊断用：当前绑定的库、基线长度与记账的文件尺寸。"""
-        path = self._path
-        name = Path(path).name[:8] if path else "-"
-        return f"lib={name} snap={len(self._snapshot)} size={self._stamp[1]}"
 
     @property
     def is_watching(self) -> bool:
@@ -260,8 +251,6 @@ class AntigravityChatCollector:
             self._published_working = None
             self._shown.clear()
             self._ticks = 0
-            self._last_replace_log = 0.0
-            self._last_error_log = 0.0
 
     def poll(self) -> None:
         """采集一次；主会话和并发工作会话按 stat 差量增量读取，无变化不触库。"""
@@ -300,11 +289,7 @@ class AntigravityChatCollector:
                 Path(self._path), self._cache
             )
         except (sqlite3.Error, OSError, ValueError) as exc:
-            # 高频轮询下被写锁挡住是常事，同一条错误每 10 秒只记一次，别把日志刷满。
-            now = self._clock()
-            if now - self._last_error_log >= 10.0:
-                self._last_error_log = now
-                AppLogger.warn("ChatSync", f"采集会话失败：{exc}")
+            AppLogger.warn("ChatSync", f"采集会话失败：{exc}")
             return
         self._stamp = stamp
         self._known_stamps[self._path] = stamp
@@ -566,10 +551,6 @@ class AntigravityChatCollector:
             self._snapshot = current
             fresh = [message for message in messages[common:] if self._allow(message)]
             if fresh:
-                AppLogger.info(
-                    "ChatSync",
-                    f"采集到新增 {len(fresh)} 条（{len(previous)}→{len(current)}）",
-                )
                 last_idx = len(fresh) - 1
                 self._emit(
                     [
@@ -590,10 +571,6 @@ class AntigravityChatCollector:
             self._snapshot = current
             newest = messages[-1]
             if self._allow(newest):
-                now = self._clock()
-                if now - self._last_replace_log >= 2.0:
-                    self._last_replace_log = now
-                    AppLogger.info("ChatSync", f"助手续写中（{len(newest.text)} 字）")
                 self._emit(
                     [
                         self._event(
@@ -609,7 +586,6 @@ class AntigravityChatCollector:
             return
 
         # 结构对不上（会话被重写或切换）：重建基线，只补最后一条，不重放历史。
-        AppLogger.info("ChatSync", f"会话结构变化，重建基线（{len(previous)}→{len(current)}）")
         self._snapshot = current
         newest = messages[-1]
         if self._allow(newest):

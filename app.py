@@ -20,6 +20,7 @@ from models import (
     PetState,
     PetStyleMode,
 )
+from models.app_version import AppVersion
 from services.antigravity_quota_service import AntigravityQuotaService
 from services.antigravity_watcher_service import AntigravityWatcherService
 from services.app_follow_service import AppFollowService
@@ -87,7 +88,7 @@ class _SilentUpdateWorker(QThread):
             res = self._update_service.check_for_update(self._releases_url)
             self.checked.emit(res)
         except Exception as exc:
-            AppLogger.warn("Update", f"Silent startup update check failed: {exc}")
+            AppLogger.warn("Update", f"启动时静默检查更新失败：{exc}")
 
 
 class PetApplicationCoordinator(QObject):
@@ -122,7 +123,7 @@ class PetApplicationCoordinator(QObject):
         self._settings_service = SettingsService()
         self._settings: PetSettings = self._settings_service.load()
         AppLogger.initialize(self._settings.enable_runtime_log)
-        AppLogger.info("App", f"GUI starting. args={args}")
+        AppLogger.info("App", f"桌宠启动（{AppVersion.current_display()}）args={args}")
         UpdateService.cleanup_old_staging_folders()
 
         self._profile_service = CharacterProfileService(self._settings_service.settings_folder)
@@ -275,7 +276,6 @@ class PetApplicationCoordinator(QObject):
 
     @Slot(str)
     def _on_external_wake(self, app_key: str) -> None:
-        AppLogger.info("IPC", f"External wake event received: app_key={app_key!r}")
         if app_key:
             self._show_pet_with_wake_greeting(app_key)
         else:
@@ -343,7 +343,6 @@ class PetApplicationCoordinator(QObject):
             self._apply_game_topmost_suppression(True, behind_hwnd=self._game_mode_hwnd)
 
     def _on_antigravity_started(self) -> None:
-        AppLogger.info("Watcher", "Watcher detected Antigravity started.")
         if self._settings.follow_antigravity:
             self._show_pet_with_wake_greeting("antigravity")
 
@@ -352,7 +351,6 @@ class PetApplicationCoordinator(QObject):
             self._show_pet_with_wake_greeting("antigravity-cli")
 
     def _on_gemini_app_started(self) -> None:
-        AppLogger.info("Watcher", "Watcher detected Gemini desktop app started.")
         if self._settings.follow_gemini_app:
             self._show_pet_with_wake_greeting("gemini")
 
@@ -596,7 +594,7 @@ class PetApplicationCoordinator(QObject):
         if self._is_exiting:
             return
         self._is_exiting = True
-        AppLogger.info("App", f"Graceful exit started (allow_respawn_watcher={allow_respawn_watcher}).")
+        AppLogger.info("App", "桌宠正常退出")
 
         try:
             windows = (

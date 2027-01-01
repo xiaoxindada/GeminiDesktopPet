@@ -1567,7 +1567,7 @@ def _resolve_uwp_child_info(frame_hwnd: int, host_pid: int) -> tuple[int, str]:
     try:
         _user32.EnumChildWindows(frame_hwnd, _WNDENUMPROC(_cb), 0)
     except Exception as exc:
-        AppLogger.warn("GameDetect", f"EnumChildWindows failed: {type(exc).__name__}")
+        AppLogger.warn("GameDetect", f"枚举子窗口失败：{type(exc).__name__}")
     return (found_pid or host_pid, found_cls)
 
 
@@ -1740,13 +1740,13 @@ def sample_system_game_snapshot(
         except Exception as exc:
             if not enum_err_logged:
                 enum_err_logged = True
-                AppLogger.warn("GameDetect", f"EnumWindows callback error: {type(exc).__name__}")
+                AppLogger.warn("GameDetect", f"读取窗口信息失败：{type(exc).__name__}")
         return True
 
     try:
         _user32.EnumWindows(_WNDENUMPROC(_enum_cb), 0)
     except Exception as exc:
-        AppLogger.warn("GameDetect", f"EnumWindows failed: {type(exc).__name__}")
+        AppLogger.warn("GameDetect", f"枚举窗口失败：{type(exc).__name__}")
 
     # 确保前台窗口排在最前，同级按窗口面积从大到小排序，优先选中主渲染窗口
     windows.sort(
@@ -1917,12 +1917,12 @@ class GameDetectionService:
             try:
                 self._poll(emit_via_signal=True)
             except Exception as exc:
-                AppLogger.warn("GameDetect", f"Initial game poll failed: {type(exc).__name__}")
+                AppLogger.error("GameDetect", f"游戏检测失败：{type(exc).__name__}")
         while not self._stop_event.wait(self._interval_sec):
             try:
                 self._poll(emit_via_signal=True)
             except Exception as exc:
-                AppLogger.warn("GameDetect", f"Background game poll failed: {type(exc).__name__}")
+                AppLogger.error("GameDetect", f"游戏检测失败：{type(exc).__name__}")
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -1987,17 +1987,10 @@ class GameDetectionService:
             if entered:
                 AppLogger.info(
                     "GameDetect",
-                    f"Game launch detected: process={proc_name!r}, reason={reason}, "
-                    f"score={score}, hwnd=0x{game_hwnd:x}",
+                    f"检测到游戏：{proc_name}（依据={reason}, 评分={score}）",
                 )
             elif not is_active:
-                AppLogger.info("GameDetect", "All tracked games exited; restoring topmost.")
-            else:
-                AppLogger.info(
-                    "GameDetect",
-                    f"Tracked game window updated: process={proc_name!r}, reason={reason}, "
-                    f"hwnd=0x{game_hwnd:x}",
-                )
+                AppLogger.info("GameDetect", "游戏已全部退出，恢复置顶")
             self._emit_change(is_active, entered, proc_name, game_hwnd, emit_via_signal)
 
     def _emit_change(

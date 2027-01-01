@@ -252,16 +252,11 @@ class AppFollowService:
         # 主界面自带联动监听，先停止旧后台守护以释放用户目录副本，再同步启动入口。
         self.stop_follow_watcher()
         self.set_follow_watcher_run(enabled)
-        AppLogger.info(
-            "AppFollow",
-            f"同步应用联动状态：Antigravity={settings.follow_antigravity}, GeminiApp={settings.follow_gemini_app}, AntigravityCLI={settings.follow_antigravity_cli}, StartupShortcut={enabled}",
-        )
 
     def disable_follow(self) -> None:
         self.set_follow_watcher_run(False)
         self.stop_follow_watcher()
         self.cleanup_staged_watcher_exe()
-        AppLogger.info("AppFollow", "已停用应用跟随联动并清除开机待机入口")
 
     @staticmethod
     def try_signal_named_event(event_name: str) -> bool:
@@ -485,7 +480,6 @@ class AppFollowService:
         except Exception as exc:
             AppLogger.warn("AppFollow", f"启动后台冷启动监听进程失败 (cmd={cmd})：{exc}")
             return False
-        AppLogger.info("AppFollow", f"已交接至后台冷启动监听进程：cmd={cmd}, cwd={cwd}")
         return True
 
     @staticmethod
@@ -557,17 +551,15 @@ class AppFollowService:
             AppLogger.initialize(settings.enable_runtime_log)
 
         if should_watch_target and watch_target and not os.path.exists(watch_target):
-            AppLogger.info("FollowWatcher", f"主程序文件不存在，后台监听自动退出：{watch_target}")
+            AppLogger.warn("FollowWatcher", f"主程序文件不存在，后台监听自动退出：{watch_target}")
             return 0
 
         if not cls.any_follow_enabled(settings):
-            AppLogger.info("FollowWatcher", "未启用任何跟随应用联动，后台监听退出")
             return 0
 
         watcher_mutex = Win32Mutex(options.watcher_mutex_name)
         if not watcher_mutex.acquire():
             watcher_mutex.release()
-            AppLogger.info("FollowWatcher", "已有后台监听实例在运行，当前进程退出")
             return 0
 
         stop_event = Win32Event(options.stop_watcher_event_name, manual_reset=True, initial_state=False)
@@ -588,7 +580,7 @@ class AppFollowService:
                     settings, sample_ag, sample_gem, sample_cli
                 )
                 if already_key:
-                    AppLogger.info("FollowWatcher", f"冷启动监听检测到目标已运行，立即唤醒主程序：{already_key}")
+                    AppLogger.info("FollowWatcher", f"目标应用已在运行，唤醒桌宠：{already_key}")
                     if cls._launch_wake_target(options, [f"--woken-by:{already_key}"], stop_event):
                         return 0
 
@@ -612,29 +604,27 @@ class AppFollowService:
 
             AppLogger.info(
                 "FollowWatcher",
-                f"后台冷启动监听已启动：fromExit={options.from_exit}, target={watch_target}, "
-                f"baseline=(AG:{was_ag}[{len(known_ag)}], CLI:{was_cli}[{len(known_cli)}], Gemini:{was_gem}[{len(known_gem)}]), "
-                f"follow=(AG:{settings.follow_antigravity}, CLI:{settings.follow_antigravity_cli}, Gemini:{settings.follow_gemini_app})",
+                f"后台监听已启动：Antigravity={settings.follow_antigravity}, "
+                f"CLI={settings.follow_antigravity_cli}, Gemini={settings.follow_gemini_app}",
             )
 
             while wait_any_events([stop_event, stop_all_event], poll_ms) == -1:
                 if cls.is_main_instance_running(options.main_mutex_name):
                     break
                 if should_watch_target and watch_target and not os.path.exists(watch_target):
-                    AppLogger.info("FollowWatcher", "检测到主程序文件已移除，后台监听自动退出以释放占用")
+                    AppLogger.warn("FollowWatcher", "主程序文件已被移除，后台监听自动退出")
                     break
 
                 cur_mtime = cls._get_mtime_safe(settings_path)
                 if cur_mtime != last_settings_mtime:
                     if last_settings_mtime > 0 and cur_mtime == 0:
-                        AppLogger.info("FollowWatcher", "检测到 user_config.json 已被移除，后台监听自动退出")
+                        AppLogger.warn("FollowWatcher", "配置文件已被移除，后台监听自动退出")
                         break
                     last_settings_mtime = cur_mtime
                     settings = settings_service.load()
                     if is_standalone:
                         AppLogger.set_enabled(settings.enable_runtime_log)
                     if not cls.any_follow_enabled(settings):
-                        AppLogger.info("FollowWatcher", "检测到设置已关闭全部跟随联动，后台监听退出")
                         break
 
                 ag_snap = sample_ag()
@@ -663,11 +653,10 @@ class AppFollowService:
                     continue
 
                 app_key = "antigravity" if wake_ag else ("gemini" if wake_gem else "antigravity-cli")
-                AppLogger.info("FollowWatcher", f"检测到冷启动目标应用：{app_key}，正在唤醒桌宠主程序")
+                AppLogger.info("FollowWatcher", f"检测到目标应用启动，唤醒桌宠：{app_key}")
                 if cls._launch_wake_target(options, [f"--woken-by:{app_key}"], stop_event):
                     return 0
 
-            AppLogger.info("FollowWatcher", "后台冷启动监听已收到停止信号并退出")
             return 0
         finally:
             stop_event.close()

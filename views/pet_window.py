@@ -143,7 +143,6 @@ _SYNC_POLL_MS = 120
 _SYNC_MIN_INTERVAL = 0.25
 _SYNC_REPLACE_INTERVAL = 0.12
 _SYNC_QUEUE_LIMIT = 10
-_SYNC_HEARTBEAT_SEC = 60.0
 _SYNC_BUBBLE_IDLE_MS = 3000
 # 反重力播报联动动作：每轮新对话随机选定前 4 个忙碌动作之一并在完成前固定，完成后切开心（hum）动作；
 # Q 版与标准立绘共用同一组 PetState，由 SpriteManager 按当前形象加载对应贴图。
@@ -700,9 +699,7 @@ class PetWindow(QWidget):
         self._sync_turn_pose: Optional[PetState] = None
         self._sync_last_busy_pose: Optional[PetState] = None
         self._sync_working_sessions: set[str] = set()
-        # 心跳：按时间写日志，确认轮询是否真的在跑；SQLite 与文件扫描在后台线程执行，主线程仅消费内存队列。
-        self._ag_dbg_ticks = 0
-        self._ag_dbg_last = time.monotonic()
+        # SQLite 与文件扫描在后台线程执行，主线程仅消费内存队列。
         self._ag_poll_stop = threading.Event()
         self._ag_poll_thread: Optional[threading.Thread] = None
         self._ag_probe_cancel: Optional[threading.Event] = None
@@ -5915,8 +5912,6 @@ class PetWindow(QWidget):
         self._ag_last_replace = 0.0
         self._ag_pending_replace = None
         self._clear_sync_pose_state(release_pose=False)
-        self._ag_dbg_ticks = 0
-        self._ag_dbg_last = time.monotonic()
         # 首拉只记基线：已有的历史不重放，只播之后的新内容；若此时已有并发会话正在运行则同步进入工作态。
         self._ag_baseline = self._ag_sync_state.counters()
         initial_working = set(self._ag_collector.working_ids)
@@ -5937,10 +5932,7 @@ class PetWindow(QWidget):
                 self._show_sync_chat_session()
         if not silent and not self._is_chat_open:
             self.show_bubble("Antigravity 对话播报已开启喵～新消息会出现在这里", 4.0)
-        AppLogger.info(
-            "ChatSync",
-            f"开始播报：{conversation.source_id[:8]}, 基线={len(conversation.messages)}",
-        )
+        AppLogger.info("ChatSync", "已连接反重力对话播报")
 
     def start_antigravity_sync(self, *, silent: bool = False) -> None:
         """开启反重力对话播报：新消息直接显示在桌宠气泡里。
@@ -5958,7 +5950,6 @@ class PetWindow(QWidget):
                         self._chat_save_status.setText("等待可同步的 Antigravity 对话")
                     else:
                         self.show_bubble("等待可同步的 Antigravity 对话喵～", 3.5)
-                    AppLogger.warn("ChatSync", "尚无可同步的反重力对话，稍后重试")
                 return
             self._bind_antigravity_conversation(binding, silent=silent)
         except Exception as exc:
@@ -6024,16 +6015,6 @@ class PetWindow(QWidget):
                 self._ag_next_retry_at = now + 10.0
                 self._probe_antigravity_sync_async()
             return
-        self._ag_dbg_ticks += 1
-        now = time.monotonic()
-        if now - self._ag_dbg_last >= _SYNC_HEARTBEAT_SEC:
-            # 定时器一旦挂掉这里就断流，看日志能立刻分辨是没变化还是没在跑。
-            self._ag_dbg_last = now
-            AppLogger.info(
-                "ChatSync",
-                f"心跳 ticks={self._ag_dbg_ticks} 队列={len(self._ag_playback)} "
-                f"{self._ag_collector.stats}",
-            )
         try:
             self._consume_antigravity_changes()
             self._play_antigravity_queue()
@@ -6146,9 +6127,7 @@ class PetWindow(QWidget):
         ):
             return
         self._ag_last_shown = now
-        event = self._ag_playback.popleft()
-        self._show_sync_event(event)
-        AppLogger.info("ChatSync", f"播报：{event.role}/{event.kind} {event.text[:24]}")
+        self._show_sync_event(self._ag_playback.popleft())
 
     def _can_apply_sync_pose(self) -> bool:
         """仅在不与打盹、贴边、普通对话、拖拽及锁定交互动作冲突时允许同步联动动作。"""

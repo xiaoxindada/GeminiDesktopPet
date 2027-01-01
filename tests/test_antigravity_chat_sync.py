@@ -352,7 +352,7 @@ class TestAntigravityChatCollector(unittest.TestCase):
         done = threading.Event()
 
         def _read_from_ui() -> None:
-            _ = (collector.is_watching, collector.working_ids, collector.stats)
+            _ = (collector.is_watching, collector.working_ids)
             done.set()
 
         with collector._lock:

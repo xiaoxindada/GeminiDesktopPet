@@ -741,10 +741,6 @@ class AntigravityQuotaService:
                     continue
 
                 source_detail = f"{source.label} · {endpoint.scheme}://{_RPC_HOST}:{endpoint.port}"
-                AppLogger.info(
-                    "Quota",
-                    f"额度查询成功：来源={source.label}, 分组={len(groups)}, 套餐={plan or 'unknown'}",
-                )
                 return QuotaSnapshot(
                     True,
                     None,
