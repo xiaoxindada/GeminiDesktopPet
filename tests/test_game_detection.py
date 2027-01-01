@@ -99,26 +99,28 @@ def test_blacklisted_apps_are_excluded_even_when_fullscreen_with_d3d() -> None:
     assert not classify_window_candidate(crash_tool, deep_inspector=inspector).is_game
 
 
-def test_wallpaper_engine_renderers_never_trigger_game_mode() -> None:
+def test_wallpaper_engine_renderers_never_trigger_game_mode(tmp_path: Path) -> None:
     # 壁纸子进程没有主窗口，但会持续使用 GPU，安装目录也带有 Steam DLL。
     fingerprint = StaticExeFingerprint(has_engine_marker=True, engine_markers=("steam_api64.dll",))
     gpu = ProcessGpuMetrics(util_3d_pct=7.0)
-    for name, path in (
-        ("webwallpaper64.exe", r"D:\Steam\steamapps\common\wallpaper_engine\bin\webwallpaper64.exe"),
-        ("WebWallpaper32.exe", r"D:\Tools\bin\WebWallpaper32.exe"),
-        ("renderer.exe", r"D:\Apps\Wallpaper Engine\bin\renderer.exe"),
-        ("helper.exe", r"D:\Steam\steamapps\common\wallpaper_engine\bin\helper.exe"),
+    library = tmp_path / "steamapps" / "common"
+    game = library / "Game" / "Game.exe"
+    for renderer in (
+        tmp_path / "webwallpaper64.exe",
+        tmp_path / "WebWallpaper32.exe",
+        tmp_path / "Wallpaper Engine" / "renderer.exe",
+        library / "wallpaper_engine" / "bin" / "helper.exe",
     ):
         snapshot = SystemGameSnapshot(
-            processes=((101, name), (102, "Game.exe")),
-            process_paths=((101, path), (102, r"D:\Games\Game.exe")),
+            processes=((101, renderer.name), (102, game.name)),
+            process_paths=((101, str(renderer)), (102, str(game))),
             gpu_metrics=((101, gpu), (102, gpu)),
         )
         detected = detect_running_games(snapshot, fingerprint_fn=lambda _: fingerprint)
-        assert set(detected) == {102}, name
+        assert set(detected) == {102}, renderer.name
         assert detected[102].reason == "on_disk_engine_gpu"
         assert not classify_window_candidate(
-            _win(process_name=name, exe_path=path, gpu_metrics=gpu),
+            _win(process_name=renderer.name, exe_path=str(renderer), gpu_metrics=gpu),
             fingerprint_fn=lambda _: fingerprint,
         ).is_game
 
