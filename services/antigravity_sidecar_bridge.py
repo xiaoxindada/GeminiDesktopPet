@@ -30,7 +30,11 @@ INVALID = "目标对话或消息内容无效，请重新选择对话并检查输
 TOO_LARGE = "消息过长，请分段发送。"
 FAILED = "Antigravity 未能发送消息，请确认桌面端仍在运行且目标对话可用。"
 UNCERTAIN = "暂时无法确认是否送达，请先在 Antigravity 查看原对话，避免重复发送。"
-SEND_ERRORS = (UNAVAILABLE, INVALID, TOO_LARGE, FAILED, UNCERTAIN)
+CREATE_FAILED = "Antigravity 未能新建对话，请确认桌面端仍在运行且账号状态正常。"
+CREATE_UNCERTAIN = "暂时无法确认新对话是否已创建，请先在 Antigravity 查看对话列表，避免重复创建。"
+SEND_ERRORS = (UNAVAILABLE, INVALID, TOO_LARGE, FAILED, UNCERTAIN, CREATE_FAILED, CREATE_UNCERTAIN)
+# 写入端点文件，供桌宠识别宿主是否仍在运行不支持新建对话的旧版桥接。
+CAN_CREATE = "new-conversation"
 
 
 def health_proof(token: str, nonce: str, *, reply: bool = False) -> str:
@@ -39,13 +43,19 @@ def health_proof(token: str, nonce: str, *, reply: bool = False) -> str:
     return hmac.digest(token.encode("ascii"), (prefix + nonce).encode("ascii"), "sha256").hex()
 
 
-def valid_message(conversation_id: object, content: object) -> bool:
+def valid_conversation_id(value: object) -> bool:
     return bool(
-        isinstance(conversation_id, str) and conversation_id
-        and not conversation_id.startswith("-")
-        and not any(c.isspace() or unicodedata.category(c).startswith("C") for c in conversation_id)
-        and isinstance(content, str) and content.strip() and "\x00" not in content
+        isinstance(value, str) and value and not value.startswith("-")
+        and not any(c.isspace() or unicodedata.category(c).startswith("C") for c in value)
     )
+
+
+def valid_content(value: object) -> bool:
+    return bool(isinstance(value, str) and value.strip() and "\x00" not in value)
+
+
+def valid_message(conversation_id: object, content: object) -> bool:
+    return valid_conversation_id(conversation_id) and valid_content(content)
 
 
 def find_agentapi() -> str | None:
@@ -70,43 +80,68 @@ def agentapi_command_prefix(executable: str) -> list[str]:
     return [executable]
 
 
-def send_as_user(executable: str, conversation_id: str, content: str) -> dict:
-    """只发送一次。超时和异常回执都可能已经投递，不能盲目重试。"""
-    command = [*agentapi_command_prefix(executable), "send-message", "--as-user", "--", conversation_id, content]
+def _run_once(
+    executable: str, arguments: list[str], receipt_key: str, *, failed: str, uncertain: str,
+) -> tuple[dict, str]:
+    """只执行一次，返回（回执，错误文案）。超时和异常回执都可能已经生效，不能盲目重试。"""
+    command = [*agentapi_command_prefix(executable), *arguments]
     try:
         # Windows 按转义后的 UTF-16 命令行计长，末尾还要留一个空字符。
         if os.name == "nt" and len(subprocess.list2cmdline(command).encode("utf-16-le")) >= 32767 * 2:
-            return {"ok": False, "error": TOO_LARGE}
+            return {}, TOO_LARGE
         result = subprocess.run(
             command, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, encoding="utf-8", errors="surrogateescape", timeout=25,
             **(subprocess_hidden_kwargs() if os.name == "nt" else {}),
         )
     except (subprocess.TimeoutExpired, UnicodeError):
-        return {"ok": False, "error": UNCERTAIN}
+        return {}, uncertain
     except (OSError, ValueError) as exc:
         # 不回传命令行、异常文本或工具输出，避免泄露正文、令牌和本机路径。
-        error = TOO_LARGE if getattr(exc, "winerror", None) == 206 else FAILED
-        return {"ok": False, "error": error}
+        return {}, TOO_LARGE if getattr(exc, "winerror", None) == 206 else failed
     if result.returncode:
-        return {"ok": False, "error": FAILED}
+        return {}, failed
     try:
         # Windows 用独立线程读取管道，在这里统一识别解码异常和不匹配的回执。
         result.stdout.encode("utf-8")
         data = json.loads(result.stdout.lstrip("\ufeff"))
         response = data["response"]
-        receipt = response["sendMessage"]
-        if (
-            any(
-                obj.get("errors") or obj.get("error") or obj.get("ok") is False
-                for obj in (data, response, receipt)
-            )
-            or receipt["recipientId"] != conversation_id or receipt["content"] != content
+        receipt = response[receipt_key]
+        if any(
+            obj.get("errors") or obj.get("error") or obj.get("ok") is False
+            for obj in (data, response, receipt)
         ):
-            return {"ok": False, "error": UNCERTAIN}
+            return {}, uncertain
     except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
-        return {"ok": False, "error": UNCERTAIN}
-    return {"ok": True, "conversation_id": conversation_id}
+        return {}, uncertain
+    return receipt, ""
+
+
+def send_as_user(executable: str, conversation_id: str, content: str) -> dict:
+    receipt, error = _run_once(
+        executable, ["send-message", "--as-user", "--", conversation_id, content], "sendMessage",
+        failed=FAILED, uncertain=UNCERTAIN,
+    )
+    if not error and (
+        receipt.get("recipientId") != conversation_id or receipt.get("content") != content
+    ):
+        error = UNCERTAIN
+    return {"ok": False, "error": error} if error else {"ok": True, "conversation_id": conversation_id}
+
+
+def create_conversation(executable: str, content: str) -> dict:
+    """以首条消息新建对话。模型与权限沿用官方工具的默认值，不替用户指定。"""
+    receipt, error = _run_once(
+        executable, ["new-conversation", "--", content], "newConversation",
+        failed=CREATE_FAILED, uncertain=CREATE_UNCERTAIN,
+    )
+    conversation_id, prompt = receipt.get("conversationId"), receipt.get("prompt")
+    if not error and not (
+        isinstance(prompt, str) and prompt.strip() == content.strip()
+        and valid_conversation_id(conversation_id)
+    ):
+        error = CREATE_UNCERTAIN
+    return {"ok": False, "error": error} if error else {"ok": True, "conversation_id": conversation_id}
 
 
 class _BridgeHandler(BaseHTTPRequestHandler):
@@ -176,7 +211,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         self._reply(200, ok=True, pid=os.getpid(), agentapi_available=bool(self.server.agentapi), **proof)
 
     def do_POST(self) -> None:
-        if self.path != "/send-message":
+        create = self.path == "/new-conversation"
+        if not create and self.path != "/send-message":
             self._reply(404, ok=False, error="未知请求。")
             return
         try:
@@ -196,8 +232,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise ValueError
             data = json.loads(body.decode("utf-8"))
-            if not isinstance(data, dict) or not valid_message(
-                data.get("conversation_id"), data.get("content")
+            if not isinstance(data, dict) or not (
+                valid_content(data.get("content")) if create
+                else valid_message(data.get("conversation_id"), data.get("content"))
             ):
                 raise ValueError
             data["content"].encode("utf-8")
@@ -207,7 +244,10 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not self.server.agentapi:
             self._reply(503, ok=False, error=UNAVAILABLE)
             return
-        result = send_as_user(self.server.agentapi, data["conversation_id"], data["content"])
+        if create:
+            result = create_conversation(self.server.agentapi, data["content"])
+        else:
+            result = send_as_user(self.server.agentapi, data["conversation_id"], data["content"])
         self._reply(200 if result["ok"] else 502, **result)
 
 
@@ -226,6 +266,15 @@ def _endpoint_lock(path: Path):
             fcntl.flock(stream, fcntl.LOCK_EX)
         # 关闭文件时系统释放锁，进程被终止也不会留下死锁。
         yield
+
+
+def retire_endpoint(path: Path, token: str) -> None:
+    """移除指定实例的端点。桥接发现端点消失后自行退出，宿主会按重启策略拉起当前版本。"""
+    with _endpoint_lock(path):
+        info = json.loads(path.read_text(encoding="utf-8"))
+        # 期间可能已有新实例发布端点，只移除刚才确认过的那一个。
+        if isinstance(info, dict) and info.get("token") == token:
+            path.unlink()
 
 
 class BridgeServer(ThreadingHTTPServer):
@@ -269,6 +318,7 @@ class BridgeServer(ThreadingHTTPServer):
                 "started_at": time.time(),
                 "agentapi_available": bool(self.agentapi),
                 "version": 1,
+                "capabilities": [CAN_CREATE],
             })
 
     def cleanup(self) -> None:

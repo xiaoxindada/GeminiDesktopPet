@@ -184,6 +184,53 @@ def test_unconfirmed_receipts_are_never_replayed(running_bridge, sender, receipt
     run.assert_called_once()
 
 
+def test_create_conversation_returns_new_id(running_bridge, sender):
+    server, run = running_bridge
+    content = "-首条消息\n第二行"
+    receipt = {"response": {"newConversation": {"prompt": content, "conversationId": "new-demo"}}}
+    run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+    assert sender.create_conversation(content, auto_setup=False) == AntigravitySendResult(True, "new-demo")
+    run.assert_called_once()
+    assert run.call_args.args[0] == [server.agentapi, "new-conversation", "--", content]
+    assert not sender.create_conversation(" ", auto_setup=False).ok
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("code, response, error", [
+    (1, {}, bridge.CREATE_FAILED),
+    (0, {"newConversation": {"prompt": "示例"}}, bridge.CREATE_UNCERTAIN),
+    (0, {"newConversation": {"prompt": "其他", "conversationId": "demo"}}, bridge.CREATE_UNCERTAIN),
+])
+def test_unconfirmed_creation_is_never_replayed(running_bridge, sender, code, response, error):
+    _, run = running_bridge
+    run.return_value = subprocess.CompletedProcess([], code, stdout=json.dumps({"response": response}))
+    assert sender.create_conversation("示例", auto_setup=False) == AntigravitySendResult(False, "", error)
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("host_restarts", [True, False])
+def test_outdated_bridge_is_replaced_before_creation(running_bridge, sender, monkeypatch, host_restarts):
+    server, run = running_bridge
+    receipt = {"response": {"newConversation": {"prompt": "示例", "conversationId": "new-demo"}}}
+    run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+    old = _read(sender.endpoint_path)
+    del old["capabilities"]
+    sender.endpoint_path.write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr("services.antigravity_chat_sender._RESTART_WAIT", 1.0 if host_restarts else 0.1)
+
+    def restart() -> None:
+        assert not sender.endpoint_path.exists()
+        if host_restarts:
+            server.publish()
+
+    monkeypatch.setattr(sender, "ensure_sidecar_registered", restart)
+    result = sender.create_conversation("示例", startup_wait_s=0.05)
+    assert result.ok is host_restarts
+    assert run.call_count == int(host_restarts)
+    if not host_restarts:
+        assert "重启" in result.error
+
+
 def test_duplicate_headers_and_invalid_lengths_are_rejected(running_bridge):
     server, run = running_bridge
     for extra, expected in (

@@ -19,7 +19,8 @@ import time
 
 from models.app_version import get_user_config_dir
 from services.antigravity_sidecar_bridge import (
-    INVALID, MAX_BODY, SEND_ERRORS, TOO_LARGE, UNAVAILABLE, UNCERTAIN, health_proof, valid_message,
+    CAN_CREATE, CREATE_UNCERTAIN, INVALID, MAX_BODY, SEND_ERRORS, TOO_LARGE, UNAVAILABLE, UNCERTAIN,
+    health_proof, retire_endpoint, valid_content, valid_conversation_id, valid_message,
 )
 from services.antigravity_sidecar_config import register_sidecar, uninstall_sidecar_registration
 
@@ -28,6 +29,9 @@ _NOT_READY = (
     "请确认 Antigravity 桌面端正在运行。首次启用时可在 Automations 中确认桌宠桥接，"
     "或重启一次 Antigravity 后重试。"
 )
+_OUTDATED = "桌宠桥接需要更新后才能新建对话，请重启一次 Antigravity 后重试。"
+# 旧版桥接退出后由宿主重新拉起，留出比首次连接更长的等待时间。
+_RESTART_WAIT = 12.0
 _SETUP_FAILED = "无法启用桌宠桥接，请检查 Antigravity 配置格式、目录权限和桌宠安装文件。"
 
 
@@ -110,7 +114,10 @@ class AntigravityChatSender:
         with self._setup_lock:
             uninstall_sidecar_registration(self.gemini_config_dir)
 
-    def _request(self, endpoint: dict, *, timeout: float, body: bytes | None = None) -> dict:
+    def _request(
+        self, endpoint: dict, *, timeout: float, body: bytes | None = None,
+        path: str = "/send-message",
+    ) -> dict:
         # 直连固定回环地址，不解析代理和重定向。正文只能走通过探测的同一条连接。
         token = endpoint["token"]
         if body is None:
@@ -128,7 +135,7 @@ class AntigravityChatSender:
         if body is None:
             connection.request("GET", "/health", headers=headers)
         else:
-            connection.request("POST", "/send-message", body=body, headers=headers)
+            connection.request("POST", path, body=body, headers=headers)
             # Windows 上 shutdown 不一定唤醒已阻塞的 recv。等待工具执行期间分段检查取消标记。
             deadline = time.monotonic() + timeout
             while not self._cancelled.is_set():
@@ -188,6 +195,8 @@ class AntigravityChatSender:
                 and health["pid"] == endpoint["pid"]
             ):
                 endpoint["agentapi_available"] = health.get("agentapi_available") is True
+                capabilities = endpoint.get("capabilities")
+                endpoint["can_create"] = isinstance(capabilities, list) and CAN_CREATE in capabilities
                 return endpoint
         except (OSError, ValueError, HTTPException, RecursionError):
             pass
@@ -204,24 +213,62 @@ class AntigravityChatSender:
             finally:
                 self._disconnect()
 
+    def create_conversation(
+        self, content: str, *, auto_setup: bool = True, startup_wait_s: float = 5.0,
+    ) -> AntigravitySendResult:
+        """以首条消息在宿主机新建对话，成功时结果携带新对话的标识。"""
+        with self._send_lock:
+            try:
+                return self._send_once("", content, auto_setup, startup_wait_s, create=True)
+            finally:
+                self._disconnect()
+
+    def _usable_endpoint(self, timeout: float, create: bool) -> dict | None:
+        endpoint = self._healthy_endpoint(timeout)
+        if endpoint is not None and create and not endpoint["can_create"]:
+            self._disconnect()
+            return None
+        return endpoint
+
+    def _retire_outdated_bridge(self) -> bool:
+        """桌宠更新后，宿主可能仍在运行不支持新建对话的旧桥接，让它退出并换用当前版本。"""
+        endpoint = self._healthy_endpoint(0.6)
+        if endpoint is None or endpoint["can_create"]:
+            return False
+        self._disconnect()
+        try:
+            retire_endpoint(self.endpoint_path, endpoint["token"])
+        except (OSError, ValueError, RecursionError):
+            pass
+        return True
+
     def _send_once(
         self, conversation_id: str, content: str, auto_setup: bool, startup_wait_s: float,
+        *, create: bool = False,
     ) -> AntigravitySendResult:
+        uncertain = CREATE_UNCERTAIN if create else UNCERTAIN
+
         def failure(error: str) -> AntigravitySendResult:
             return AntigravitySendResult(False, conversation_id, error)
 
-        if not valid_message(conversation_id, content):
+        if not (valid_content(content) if create else valid_message(conversation_id, content)):
             return failure(INVALID)
+        payload = {"content": content}
+        if not create:
+            payload["conversation_id"] = conversation_id
         try:
-            body = json.dumps(
-                {"conversation_id": conversation_id, "content": content}, ensure_ascii=False
-            ).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except UnicodeError:
             return failure(INVALID)
         if len(body) > MAX_BODY:
             return failure(TOO_LARGE)
 
-        endpoint = self._healthy_endpoint(0.6)
+        endpoint = self._usable_endpoint(0.6, create)
+        outdated = False
+        if endpoint is None and create and auto_setup and not self._cancelled.is_set():
+            outdated = self._retire_outdated_bridge()
+            if outdated:
+                startup_wait_s = max(startup_wait_s, _RESTART_WAIT)
         if endpoint is None and auto_setup and not self._cancelled.is_set():
             try:
                 self.ensure_sidecar_registered()
@@ -229,26 +276,30 @@ class AntigravityChatSender:
                 return failure(_SETUP_FAILED)
             deadline = time.monotonic() + max(0.0, startup_wait_s)
             while (remaining := deadline - time.monotonic()) > 0:
-                endpoint = self._healthy_endpoint(min(remaining, 0.6))
+                endpoint = self._usable_endpoint(min(remaining, 0.6), create)
                 if endpoint is not None:
                     break
                 if self._cancelled.wait(min(0.25, max(0.0, deadline - time.monotonic()))):
                     break
         if self._cancelled.is_set():
-            return failure(UNCERTAIN)
+            return failure(uncertain)
         if endpoint is None:
-            return failure(_NOT_READY)
+            return failure(_OUTDATED if outdated else _NOT_READY)
         if not endpoint["agentapi_available"]:
             return failure(UNAVAILABLE)
 
         # 只重试幂等的健康探测。发送阶段不重放正文，也不显示未知端点返回的原始错误。
         try:
-            result = self._request(endpoint, timeout=30.0, body=body)
+            result = self._request(
+                endpoint, timeout=30.0, body=body,
+                path="/new-conversation" if create else "/send-message",
+            )
         except (OSError, ValueError, HTTPException, RecursionError):
-            return failure(UNCERTAIN)
+            return failure(uncertain)
         if result.get("ok") is True:
-            if result.get("conversation_id") == conversation_id:
-                return AntigravitySendResult(True, conversation_id)
-            return failure(UNCERTAIN)
+            target = result.get("conversation_id")
+            if valid_conversation_id(target) if create else target == conversation_id:
+                return AntigravitySendResult(True, target)
+            return failure(uncertain)
         error = result.get("error")
-        return failure(error if error in SEND_ERRORS else UNCERTAIN)
+        return failure(error if error in SEND_ERRORS else uncertain)
