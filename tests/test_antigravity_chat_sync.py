@@ -1007,6 +1007,115 @@ class TestClientWindowFollow(unittest.TestCase):
 
 
 class TestSyncBubbleChatIsolation(unittest.TestCase):
+    def test_blank_page_creates_on_host_and_keeps_regular_chat(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        from models.pet_settings import PetSettings
+        from services.antigravity_chat_collector import SyncEvent
+        from services.antigravity_chat_sender import AntigravityChatSender, AntigravitySendResult
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            root = Path(tmp)
+            desktop = root / "antigravity" / "conversations"
+            desktop.mkdir(parents=True)
+            chat = Mock(spec=GeminiChatService)
+            chat.get_api_error.return_value = ""
+            chat.resolve_chat_provider.return_value = ""
+            sender = Mock(spec=AntigravityChatSender)
+            sender.create_conversation.side_effect = [
+                AntigravitySendResult(False, "", "示例失败"),
+                AntigravitySendResult(True, "created"),
+            ]
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=False, sound_enabled=False),
+                Mock(settings_path=root / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), chat,
+            )
+            try:
+                pet._ag_sync_timer.stop()
+                pet._ag_sync_service = AntigravityChatSyncService((desktop,))
+                pet._ag_sender = sender
+                pet._ag_mirror_active = True
+                pet._ag_source_app = "antigravity"
+                pet._ag_current_source_id = "old"
+                pet._ag_db_path = str(desktop / "old.db")
+                blank = {"new": True, "manual": False, "switched": False}
+                pet._ag_sync_state.write("status", blank)
+                pet._consume_antigravity_changes()
+                # 没有实时对话时默认仍是普通聊天，选择实时对话后无需再点按钮即可输入首条消息。
+                pet.open_chat_dialog()
+                self.assertFalse(pet._ag_viewing_sync)
+                pet._chat_input.setText("普通草稿")
+                rows = [pet._history_list.item(i) for i in range(pet._history_list.count())]
+                pet._select_chat_session(next(
+                    row for row in rows if row.data(Qt.ItemDataRole.UserRole) == pet._ag_sync_session_id
+                ))
+                self.assertTrue(pet._ag_viewing_sync)
+                self.assertEqual(pet._chat_input.text(), "")
+                self.assertTrue(pet._chat_input.isEnabled())
+                self.assertEqual(pet._ag_poll_requests.get_nowait(), ("resume", None))
+                # 原对话仍在后台更新，不能混进新对话的卡片。
+                pet._ag_sync_state.write("events", {"items": [
+                    SyncEvent("assistant", "原对话回复", "message", source_id="old"),
+                ]})
+                pet._consume_antigravity_changes()
+                self.assertFalse(pet._chat_message_rows)
+
+                pet._chat_input.setText("首条消息")
+                for failed in (True, False):
+                    pet._submit_chat()
+                    self.assertTrue(pet._ag_send_worker.wait(2000))
+                    app.processEvents()
+                    self.assertEqual(pet._chat_input.text(), "首条消息" if failed else "")
+                    self.assertEqual(pet._ag_error, "示例失败" if failed else "")
+                sender.create_conversation.assert_called_with("首条消息")
+                sender.send_message.assert_not_called()
+                chat.ask.assert_not_called()
+                self.assertEqual(pet._ag_poll_requests.get_nowait(), ("created", "created"))
+                self.assertFalse(pet._chat_input.isEnabled())
+
+                pet._ag_sync_state.write("status", {
+                    "source_id": "created", "source_app": "antigravity", "switched": True,
+                    "db_path": str(desktop / "created.db"), "title": "首条消息",
+                    "recent": [SyncEvent("user", "首条消息", "message", source_id="created")],
+                })
+                pet._on_ag_target_ready(pet._ag_collector, True)
+                self.assertEqual([label.text() for label in pet._ag_sync_labels], ["你：首条消息"])
+                self.assertEqual(pet._ag_current_source_id, "created")
+                self.assertFalse(pet._ag_new_target)
+                self.assertTrue(pet._chat_input.isEnabled())
+
+                pet._chat_input.setText("当前对话草稿")
+                pet._ag_sync_state.write("status", blank)
+                pet._consume_antigravity_changes()
+                self.assertTrue(pet._ag_new_target)
+                self.assertEqual(pet._chat_input.text(), "")
+                self.assertFalse(pet._chat_message_rows)
+                self.assertEqual(pet._ag_drafts[str(desktop / "created.db")][0], "当前对话草稿")
+
+                # “＋ 新对话”始终新建普通聊天，不会发往宿主机。
+                pet._new_chat_btn.click()
+                self.assertFalse(pet._ag_viewing_sync)
+                self.assertFalse(pet._chat_readonly)
+                with patch("views.pet_window._ChatWorker") as regular_worker:
+                    pet._chat_input.setText("普通消息")
+                    pet._submit_chat()
+                self.assertEqual(regular_worker.call_args.args[:2], (chat, "普通消息"))
+                self.assertEqual(sender.create_conversation.call_count, 2)
+            finally:
+                if pet._ag_send_worker is not None:
+                    pet._ag_send_worker.wait(2000)
+                pet.close()
+
     def test_sidecar_input_routing_draft_and_cli_isolation(self) -> None:
         from unittest.mock import Mock, patch
 
