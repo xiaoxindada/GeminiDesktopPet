@@ -6,8 +6,6 @@ import os
 import sys
 from typing import Optional
 
-from services.app_follow_service import AppFollowService
-
 
 def parse_watcher_args(argv: list[str]) -> tuple[bool, Optional[str]]:
     """解析 --from-exit 与 --target-exe 参数。"""
@@ -30,6 +28,13 @@ def parse_watcher_args(argv: list[str]) -> tuple[bool, Optional[str]]:
 
 def main(args: Optional[list[str]] = None) -> int:
     argv = list(sys.argv[1:] if args is None else args)
+    if "--sidecar-bridge" in argv:
+        from services.antigravity_sidecar_bridge import main as run_bridge
+
+        return run_bridge(argv)
+
+    from services.app_follow_service import AppFollowService
+
     from_exit, target_path = parse_watcher_args(argv)
     if target_path:
         target_path = os.path.abspath(target_path)

@@ -9,10 +9,6 @@ from typing import Optional
 
 from models.app_version import AppVersion
 
-from services.app_follow_service import AppFollowService
-from services.app_logger import AppLogger
-from services.settings_service import SettingsService
-
 
 def _handle_apply_update(args: list[str]) -> int:
     low = [a.lower() for a in args]
@@ -30,6 +26,8 @@ def _handle_apply_update(args: list[str]) -> int:
         parent_pid = 0
     target_dir = args[idx + 2]
 
+    from services.app_logger import AppLogger
+    from services.settings_service import SettingsService
     from services.update_service import UpdateService
 
     settings = SettingsService().load()
@@ -39,6 +37,8 @@ def _handle_apply_update(args: list[str]) -> int:
 
 
 def _handle_close_pet(args: list[str]) -> int:
+    from services.app_follow_service import AppFollowService
+
     low = {a.lower() for a in args}
     AppFollowService.stop_all_instances(
         stop_all="--stop-all" in low,
@@ -48,6 +48,9 @@ def _handle_close_pet(args: list[str]) -> int:
 
 
 def _handle_disable_follow() -> int:
+    from services.app_follow_service import AppFollowService
+    from services.settings_service import SettingsService
+
     service = SettingsService()
     settings = service.load()
     settings.follow_antigravity = False
@@ -75,6 +78,7 @@ def main(args: Optional[list[str]] = None) -> int:
             "  --force               配合 --close-pet 强制结束残留进程\n"
             "  --disable-follow      关闭应用跟随联动并停止守护进程\n"
             "  --follow-watcher      以无头后台跟随守护模式运行\n"
+            "  --sidecar-bridge      运行 Antigravity 桌面会话桥接（可指定 --endpoint-file）\n"
             "  --version, -V         显示当前版本号"
         )
         return 0
@@ -92,8 +96,14 @@ def main(args: Optional[list[str]] = None) -> int:
     if "--disable-follow" in low:
         return _handle_disable_follow()
 
+    if "--sidecar-bridge" in argv:
+        from services.antigravity_sidecar_bridge import main as run_bridge
+
+        return run_bridge(argv)
+
     if "--follow-watcher" in low:
         from follow_watcher import parse_watcher_args
+        from services.app_follow_service import AppFollowService
 
         from_exit, target_path = parse_watcher_args(argv)
         return AppFollowService.run_follow_watcher(from_exit, target_path=target_path)

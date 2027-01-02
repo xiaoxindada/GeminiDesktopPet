@@ -56,11 +56,19 @@ def _runs_project_entry_script(proc: psutil.Process) -> bool:
     return False
 
 
+def _is_sidecar(proc: psutil.Process) -> bool:
+    # 桥接由宿主托管，源码入口和手动启动的守护副本也必须排除。
+    return (proc.name() or "").lower() == "geminidesktoppet_sidecarbridge.exe" or any(
+        arg.lower() == "--sidecar-bridge" for arg in (proc.cmdline() or ())
+    )
+
+
 def _is_pet_process(proc: psutil.Process) -> bool:
     """判断进程是否属于本桌宠或其后台守护（兼容打包态与源码态）。"""
     try:
         name = (proc.name() or "").lower()
-        return name in _PET_PROCESS_NAMES or (name.startswith("python") and _runs_project_entry_script(proc))
+        matches = name in _PET_PROCESS_NAMES or (name.startswith("python") and _runs_project_entry_script(proc))
+        return matches and not _is_sidecar(proc)
     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
         return False
 
@@ -155,7 +163,7 @@ class PetProcessService:
                         if "--close-pet" in cmd_low:
                             continue
                     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                        pass
+                        continue
                     result.append(proc)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
@@ -164,14 +172,13 @@ class PetProcessService:
     @staticmethod
     def kill_process_tree_safe(proc: psutil.Process) -> None:
         try:
-            children = proc.children(recursive=True)
-            for child in children:
-                try:
-                    child.kill()
-                except Exception:
-                    pass
+            # 逐层遍历才能跳过整个桥接子树，不能仅在枚举根进程时过滤。
+            if _is_sidecar(proc):
+                return
+            for child in proc.children():
+                PetProcessService.kill_process_tree_safe(child)
             proc.kill()
-        except Exception:
+        except (psutil.Error, OSError):
             pass
 
     @staticmethod

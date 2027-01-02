@@ -52,6 +52,8 @@ def _confirm(targets: CleanupTargets) -> bool:
     print(f"  1. 统一用户配置与数据目录 : {targets.user_config_dir}")
     print("     （包含设置、角色档案、对话记录、日志、音效与更新缓存，删除后无法恢复）")
     print("  2. 用户启动目录开机快捷方式（若存在）")
+    if targets.gemini_config_dir is not None:
+        print("  3. 桌宠在 Antigravity 中的实时对话联动（保留其他配置）")
     print()
     return _ask("确认继续清理? [y/N]: ") in ("y", "yes")
 
