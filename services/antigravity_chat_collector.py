@@ -144,6 +144,7 @@ class AntigravityChatCollector:
         self._ticks = 0
         self._path: Optional[str] = None
         self._source_id = ""
+        self._manual_target = False
         # 主库与 -wal 的 (mtime, size) 四元组；WAL 模式下新内容可能还没落进主库。
         self._stamp: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._cache: Optional[ConversationCache] = None
@@ -159,7 +160,7 @@ class AntigravityChatCollector:
         # 记录各会话最近一次确认存在运行步骤或写入变动的时间，用于无工作流程时自动退出。
         self._session_active_at: dict[str, float] = {}
         self._published_working: Optional[tuple[str, ...]] = None
-        self._shown: dict[tuple[str, str], float] = {}
+        self._shown: dict[tuple[str, str, str], float] = {}
 
     @property
     def is_watching(self) -> bool:
@@ -236,17 +237,18 @@ class AntigravityChatCollector:
             if conv.has_running_step:
                 self._peers[path_str] = _PeerSession(
                     path=path_str,
-                    source_id=conv.source_id,
+                    source_id=conv.sync_key,
                     stamp=stamp,
                     cache=cache,
                     snapshot=_signature(conv.messages),
                 )
-                self._working_sessions.add(conv.source_id)
-                self._session_active_at[conv.source_id] = self._clock()
+                self._working_sessions.add(conv.sync_key)
+                self._session_active_at[conv.sync_key] = self._clock()
 
     def watch(self, conversation: SyncedConversation) -> None:
         """绑定会话并按当前内容建基线：已有历史只作快照，同时接管已在运行中的并发会话。"""
         with self._lock:
+            self._manual_target = False
             self._peers.clear()
             self._working_sessions.clear()
             self._session_active_at.clear()
@@ -254,14 +256,38 @@ class AntigravityChatCollector:
             self._seed_known_stamps(primary_path=str(conversation.db_path))
             self._bind(conversation, switched=False)
             if conversation.has_running_step:
-                self._working_sessions.add(conversation.source_id)
-                self._session_active_at[conversation.source_id] = self._clock()
+                self._working_sessions.add(conversation.sync_key)
+                self._session_active_at[conversation.sync_key] = self._clock()
             if self._working_sessions:
                 self._publish_working(completed=False)
+
+    def bind_target(self, db_path: Optional[Path]) -> bool:
+        """指定会话时暂停自动切换，传入 None 时立即回到最新有效会话。"""
+        with self._lock:
+            try:
+                if db_path is None:
+                    conversation = self._service.latest_conversation()
+                    if conversation is None:
+                        return False
+                    cache = None
+                else:
+                    conversation, cache = self._service.read_incremental(Path(db_path))
+                if not conversation.messages:
+                    return False
+            except (sqlite3.Error, OSError, ValueError):
+                return False
+            self._manual_target = db_path is not None
+            if self._path_key(str(conversation.db_path)) == self._path_key(self._path or ""):
+                # 仅更改跟随方式，保留尚未播报的增量。
+                self._publish_status(conversation, switched=False)
+            else:
+                self._bind(conversation, switched=True, cache=cache)
+            return True
 
     def reset(self) -> None:
         with self._lock:
             self._path = None
+            self._manual_target = False
             self._source_id = ""
             self._stamp = (0, 0, 0, 0)
             self._cache = None
@@ -277,20 +303,20 @@ class AntigravityChatCollector:
             self._shown.clear()
             self._ticks = 0
 
-    def poll(self) -> None:
+    def poll(self, *, force: bool = False) -> None:
         """采集一次；主会话和并发工作会话按 stat 差量增量读取，无变化不触库。"""
         with self._lock:
             if self._path is None:
                 return
             self._ticks += 1
-            if self._ticks % self._follow_interval == 0:
+            if not self._manual_target and not force and self._ticks % self._follow_interval == 0:
                 self._follow_newest()
             if self._ticks % self._scan_interval == 0:
                 self._scan_other_sessions(force_probe=(self._ticks % (self._scan_interval * 3) == 0))
-            self._poll_primary()
+            self._poll_primary(force=force)
             self._poll_peers()
 
-    def _poll_primary(self) -> None:
+    def _poll_primary(self, *, force: bool = False) -> None:
         if self._path is None:
             return
         stamp = self._read_stamp(self._path)
@@ -307,14 +333,14 @@ class AntigravityChatCollector:
             (active_primary and self._ticks % 4 == 0)
             or self._ticks % self._force_interval == 0
         )
-        if stamp == self._stamp and not due_recheck:
+        if stamp == self._stamp and not due_recheck and not force:
             return
         try:
             conversation, cache = AntigravityChatSyncService.read_incremental(
                 Path(self._path), self._cache
             )
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            AppLogger.warn("ChatSync", f"采集会话失败：{exc}")
+        except (sqlite3.Error, OSError, ValueError):
+            AppLogger.warn("ChatSync", "采集会话失败")
             return
         self._stamp = stamp
         self._known_stamps[self._path] = stamp
@@ -372,17 +398,17 @@ class AntigravityChatCollector:
             if is_working:
                 self._peers[path_str] = _PeerSession(
                     path=path_str,
-                    source_id=conversation.source_id,
+                    source_id=conversation.sync_key,
                     stamp=stamp,
                     cache=cache,
                     snapshot=_signature(conversation.messages),
                 )
-                self._working_sessions.add(conversation.source_id)
-                self._session_active_at[conversation.source_id] = self._clock()
+                self._working_sessions.add(conversation.sync_key)
+                self._session_active_at[conversation.sync_key] = self._clock()
                 self._publish_working(completed=False)
-            elif conversation.source_id in self._working_sessions:
-                self._working_sessions.discard(conversation.source_id)
-                self._session_active_at.pop(conversation.source_id, None)
+            elif conversation.sync_key in self._working_sessions:
+                self._working_sessions.discard(conversation.sync_key)
+                self._session_active_at.pop(conversation.sync_key, None)
                 self._publish_working(completed=conversation.is_completed)
 
     def _is_idle_without_workflow(
@@ -444,7 +470,7 @@ class AntigravityChatCollector:
             # 仅正常完成且成为最后一个结束的后台会话时，补发其最终回复刷新气泡并衔接开心动作。
             if finished_ok and conversation.messages:
                 newest = conversation.messages[-1]
-                if self._allow(newest):
+                if self._allow(newest, peer.source_id):
                     self._emit(
                         [self._event(newest, source_id=peer.source_id, in_progress=False)],
                         replace=False,
@@ -488,7 +514,7 @@ class AntigravityChatCollector:
             except (sqlite3.Error, OSError, ValueError):
                 cache = None
         self._path = path_str
-        self._source_id = conversation.source_id
+        self._source_id = conversation.sync_key
         self._cache = cache
         self._stamp = self._read_stamp(self._path) or (
             conversation.mtime_ns,
@@ -503,36 +529,45 @@ class AntigravityChatCollector:
         self._snapshot = _signature(conversation.messages)
         if switched:
             if _is_conversation_working(conversation):
-                self._working_sessions.add(conversation.source_id)
-                self._session_active_at[conversation.source_id] = self._clock()
+                self._working_sessions.add(conversation.sync_key)
+                self._session_active_at[conversation.sync_key] = self._clock()
                 self._publish_working(completed=False)
-            elif conversation.source_id in self._working_sessions:
-                self._working_sessions.discard(conversation.source_id)
-                self._session_active_at.pop(conversation.source_id, None)
+            elif conversation.sync_key in self._working_sessions:
+                self._working_sessions.discard(conversation.sync_key)
+                self._session_active_at.pop(conversation.sync_key, None)
                 if not self._working_sessions:
                     self._scan_other_sessions(force_probe=True)
                 self._publish_working(
                     completed=bool(conversation.is_completed and not self._working_sessions)
                 )
+        self._publish_status(conversation, switched=switched)
+
+    def _publish_status(self, conversation: SyncedConversation, *, switched: bool) -> None:
         self._state.write(
             "status",
             {
                 "source_id": conversation.source_id,
                 "title": conversation.title,
+                "source_app": conversation.source_app,
+                "db_path": str(conversation.db_path),
+                "manual": self._manual_target,
                 "switched": switched,
             },
         )
 
     def _follow_newest(self) -> None:
         """在 Antigravity 里新建对话或切回旧对话发新消息后自动切换。"""
-        newest = self._service.newest_path()
-        if newest is None or self._path_key(str(newest)) == self._path_key(self._path or ""):
-            return
-        try:
-            conversation, cache = AntigravityChatSyncService.read_incremental(newest)
-        except (sqlite3.Error, OSError, ValueError):
-            return
-        if not conversation.messages:
+        # 新建的空库或临时损坏的库不能挡住下一条有效对话。
+        for newest in self._service.candidate_paths(12):
+            if self._path_key(str(newest)) == self._path_key(self._path or ""):
+                return
+            try:
+                conversation, cache = self._service.read_incremental(newest)
+            except (sqlite3.Error, OSError, ValueError):
+                continue
+            if conversation.messages:
+                break
+        else:
             return
         newest_key = self._path_key(str(newest))
         cur_prog = (cache.rows, cache.max_idx)
@@ -552,7 +587,7 @@ class AntigravityChatCollector:
 
     def _publish(self, conversation: SyncedConversation) -> None:
         messages = conversation.messages
-        source_id = conversation.source_id
+        source_id = conversation.sync_key
         was_in_working = source_id in self._working_sessions
         current = _signature(messages)
         previous = self._snapshot
@@ -591,13 +626,15 @@ class AntigravityChatCollector:
         if len(current) > len(previous) and common >= len(previous) - 1:
             # 追加：从第一个不同处开始播（末条可能刚好续写完成），界面自己排队。
             self._snapshot = current
-            fresh = [message for message in messages[common:] if self._allow(message)]
+            fresh = [message for message in messages[common:] if self._allow(message, source_id)]
             if fresh:
                 last_idx = len(fresh) - 1
                 self._emit(
                     [
                         self._event(
                             message,
+                            # 同一次读取可能同时看到上一条的最终文本和下一轮提问。
+                            replace=common < len(previous) and message is messages[common],
                             source_id=source_id,
                             in_progress=working and idx == last_idx,
                             stopped=stopped and idx == last_idx,
@@ -612,7 +649,7 @@ class AntigravityChatCollector:
             # 条数不变、只有末条文本变了 = 助手在原地续写，就地刷新同一条。
             self._snapshot = current
             newest = messages[-1]
-            if self._allow(newest):
+            if self._allow(newest, source_id):
                 self._emit(
                     [
                         self._event(
@@ -630,7 +667,7 @@ class AntigravityChatCollector:
         # 结构对不上（会话被重写或切换）：重建基线，只补最后一条，不重放历史。
         self._snapshot = current
         newest = messages[-1]
-        if self._allow(newest):
+        if self._allow(newest, source_id):
             self._emit(
                 [
                     self._event(
@@ -646,9 +683,12 @@ class AntigravityChatCollector:
     def _emit(self, items: list[SyncEvent], *, replace: bool) -> None:
         self._state.write("events", {"items": items, "replace": replace})
 
-    def _allow(self, message: SyncedMessage) -> bool:
+    def _allow(self, message: SyncedMessage, source_id: str) -> bool:
         """同一句提示在冷却期内不重复弹；文本一变就是新内容，自然放行。"""
-        key = (message.kind, message.text)
+        # 正文由步骤快照去重。不同轮次可以有完全相同的提问和回答。
+        if message.kind == "message":
+            return True
+        key = (source_id, message.kind, message.text)
         now = self._clock()
         last = self._shown.get(key)
         if last is not None and now - last < self._cooldown:

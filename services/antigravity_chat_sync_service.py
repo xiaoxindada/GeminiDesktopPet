@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Iterator, Optional
+from typing import Iterator, NamedTuple, Optional
 from urllib.parse import quote
 
 from services.app_logger import AppLogger
@@ -57,6 +57,11 @@ class SyncedMessage:
     kind: str = "message"
 
 
+def sync_source_key(source_id: str, source_app: str) -> str:
+    # 两个应用可能持有同名数据库。只有内部事件与工作集合使用带来源的标识。
+    return f"cli:{source_id}" if source_app == "antigravity-cli" else source_id
+
+
 @dataclass(frozen=True)
 class SyncedConversation:
     source_id: str
@@ -68,6 +73,30 @@ class SyncedConversation:
     is_working: bool = False
     has_running_step: bool = False
     is_completed: bool = False
+    source_app: str = "antigravity"
+
+    @property
+    def sync_key(self) -> str:
+        return sync_source_key(self.source_id, self.source_app)
+
+
+class RecentConversation(NamedTuple):
+    source_id: str
+    title: str
+    db_path: Path
+    source_app: str
+
+
+def _source_app(path: Path) -> str:
+    # 兼容直接传入应用目录、标准 conversations 子目录及旧的自定义单目录。
+    folder = path.parent
+    if folder.name.casefold() == "conversations":
+        folder = folder.parent
+    return "antigravity-cli" if folder.name.casefold() == "antigravity-cli" else "antigravity"
+
+
+def _title(first_user: str) -> str:
+    return " ".join(first_user.split())[:40] or "Antigravity 对话"
 
 
 @dataclass
@@ -349,7 +378,7 @@ def _build_conversation(
     for _idx, _st_type, _st_status, produced, _added in steps:
         messages.extend(produced)
     first_user = next((message.text for message in messages if message.role == "user"), "")
-    title = " ".join(first_user.split())[:40] or "Antigravity 对话"
+    title = _title(first_user)
     running = (
         has_running_step
         if authoritative_running
@@ -372,6 +401,7 @@ def _build_conversation(
         is_working=is_working,
         has_running_step=running,
         is_completed=is_completed,
+        source_app=_source_app(path),
     )
 
 
@@ -558,13 +588,54 @@ class AntigravityChatSyncService:
         ranked = self._scan()
         return Path(ranked[0][2]) if ranked else None
 
+    @staticmethod
+    def _recent_title(path: Path) -> str | None:
+        """优先只解首条有效提问，不加载整段历史或工具输出。"""
+        connection = _open_readonly_connection(path, timeout=0.05)
+        try:
+            for step_type in (14, 15, _TOOL_STEP_TYPE):
+                rows = connection.execute(
+                    "select step_payload from steps where step_type = ? order by idx", (step_type,)
+                )
+                for (payload,) in rows:
+                    try:
+                        messages, _ = _decode_step(step_type, None, payload, set())
+                    except ValueError:
+                        continue
+                    if messages:
+                        return _title(messages[0].text if step_type == 14 else "")
+            return None
+        finally:
+            connection.close()
+
+    def list_recent_conversations(
+        self, limit: int = 8, *, source_app: Optional[str] = "antigravity"
+    ) -> list[RecentConversation]:
+        recent = []
+        if limit <= 0:
+            return recent
+        for _, _, path_str, _ in self._scan():
+            path = Path(path_str)
+            app = _source_app(path)
+            if source_app is not None and source_app != app:
+                continue
+            try:
+                title = self._recent_title(path)
+            except (sqlite3.Error, OSError, ValueError):
+                continue
+            if title:
+                recent.append(RecentConversation(path.stem, title, path, app))
+                if len(recent) >= limit:
+                    break
+        return recent
+
     def latest_conversation(self) -> Optional[SyncedConversation]:
         for mtime_ns, size, path_str, _wal_size in self._scan():
             path = Path(path_str)
             try:
                 conversation = self.read_conversation(path, mtime_ns, size)
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                AppLogger.warn("ChatSync", f"跳过会话 {path.name}：{exc}")
+            except (sqlite3.Error, OSError, ValueError):
+                AppLogger.warn("ChatSync", "跳过无法读取的会话")
                 continue
             if conversation.messages:
                 return conversation

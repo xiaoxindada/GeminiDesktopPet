@@ -72,6 +72,48 @@ def _create_db(path: Path, rows: list[tuple]) -> None:
 
 
 class TestAntigravityChatSync(unittest.TestCase):
+    def test_recent_targets_and_manual_follow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            desktop = root / "antigravity" / "conversations"
+            cli = root / "antigravity-cli" / "conversations"
+            desktop.mkdir(parents=True)
+            cli.mkdir(parents=True)
+            old, newer, terminal = desktop / "old.db", desktop / "new.db", cli / "term.db"
+            for index, path in enumerate((old, newer, terminal)):
+                _create_db(path, [(0, 14, b"", _user(path.stem)), (1, 15, b"", _assistant("完成"))])
+                stamp = time.time() - 60 + index
+                os.utime(path, (stamp, stamp))
+            _create_db(desktop / "empty.db", [])
+            (desktop / "broken.db").write_bytes(b"invalid")
+            service = AntigravityChatSyncService((desktop, cli))
+            self.assertEqual([c.source_id for c in service.list_recent_conversations()], ["new", "old"])
+            self.assertEqual(service.list_recent_conversations(1), [("new", "new", newer, "antigravity")])
+            self.assertEqual(service.list_recent_conversations(source_app=None)[0].db_path, terminal)
+            self.assertEqual(service.read_conversation(terminal).source_app, "antigravity-cli")
+            self.assertEqual(service.read_incremental(old)[0].source_app, "antigravity")
+
+            state = ChatSyncState()
+            collector = AntigravityChatCollector(service, state, follow_interval=1)
+            collector.watch(service.read_conversation(terminal))
+            baseline = {}
+            self.assertEqual(dict(state.take_since(baseline))["status"]["source_app"], "antigravity-cli")
+            self.assertTrue(collector.bind_target(old))
+            status = dict(state.take_since(baseline))["status"]
+            self.assertTrue(status["manual"])
+            self.assertEqual((status["db_path"], status["source_app"]), (str(old), "antigravity"))
+            self.assertFalse(collector.bind_target(desktop / "broken.db"))
+            newest = desktop / "latest.db"
+            _create_db(newest, [(0, 14, b"", _user("另一对话"))])
+            stamp = time.time() + 60
+            os.utime(newest, (stamp, stamp))
+            collector.poll()
+            self.assertNotIn("status", dict(state.take_since(baseline)))
+            self.assertTrue(collector.bind_target(None))
+            status = dict(state.take_since(baseline))["status"]
+            self.assertFalse(status["manual"])
+            self.assertEqual(status["source_id"], "latest")
+
     @unittest.skipUnless(os.name == "nt", "Windows 路径大小写匹配")
     def test_mixed_case_wal_counts_for_ranking_and_candidate_retention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -320,6 +362,31 @@ class TestAntigravityChatCollector(unittest.TestCase):
         self.assertEqual([event.text for event in items], ["回答一", "问题二"])
         self.assertFalse(changes["events"]["replace"])
 
+    def test_forced_poll_does_not_overwrite_unread_user_message(self) -> None:
+        self._write("insert into steps values (1, 14, ?, ?)", (b"", _user("发送示例")))
+        self.collector.poll(force=True)
+        self._write("insert into steps values (2, 15, ?, ?)", (b"", _assistant("快速回复")))
+        self.collector.poll(force=True)
+        batches = [data for name, data in self.state.take_since(self.baseline) if name == "events"]
+        self.assertEqual([event.text for b in batches for event in b["items"]], ["发送示例", "快速回复"])
+        self.assertFalse(self.state.take_since(self.baseline))
+
+    def test_identical_turns_survive_burst_and_switch_discards_old_batches(self) -> None:
+        for i in range(1, 21):
+            kind, payload = (14, _user("✦")) if i % 2 else (15, _assistant("收到"))
+            self._write("insert into steps values (?, ?, ?, ?)", (i, kind, b"", payload))
+            self.collector.poll(force=True)
+        changes = self.state.take_since(self.baseline)
+        texts = [item.text for name, batch in changes if name == "events" for item in batch["items"]]
+        self.assertEqual(texts, ["✦", "收到"] * 10)
+        self._write("insert into steps values (21, 14, ?, ?)", (b"", _user("切换前")))
+        self.collector.poll(force=True)
+        other = self.directory / "other.db"
+        _create_db(other, [(0, 14, b"", _user("切换后"))])
+        self.assertTrue(self.collector.bind_target(other))
+        self.assertNotIn("events", dict(self.state.take_since(self.baseline)))
+        self.assertFalse(self.state.has_changes_since(self.baseline))
+
     def test_growing_answer_is_marked_as_replacement(self) -> None:
         self._write("insert into steps values (1, 15, ?, ?)", (b"", _assistant("回答")))
         self._changes()
@@ -335,6 +402,7 @@ class TestAntigravityChatCollector(unittest.TestCase):
         self._write("insert into steps values (2, 14, ?, ?)", (b"", _user("问题二")))
         items = self._changes()["events"]["items"]
         self.assertEqual([event.text for event in items], ["回答完成", "问题二"])
+        self.assertEqual([event.replace for event in items], [True, False])
 
     def test_identical_tool_notice_is_suppressed_within_cooldown(self) -> None:
         metadata, payload = _tool("run_command", "Command exited with code 0. Command output: ok")
@@ -737,6 +805,165 @@ class TestAntigravityChatCollector(unittest.TestCase):
 
 
 class TestSyncBubbleChatIsolation(unittest.TestCase):
+    def test_sidecar_input_routing_draft_and_cli_isolation(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from PySide6.QtWidgets import QApplication
+
+        from models.pet_settings import PetSettings
+        from services.antigravity_chat_collector import SyncEvent
+        from services.antigravity_chat_sender import AntigravityChatSender, AntigravitySendResult
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            root = Path(tmp)
+            chat = Mock(spec=GeminiChatService)
+            chat.get_api_error.return_value = ""
+            chat.resolve_chat_provider.return_value = ""
+            sender = Mock(spec=AntigravityChatSender)
+            sender.send_message.side_effect = [
+                AntigravitySendResult(False, "demo", "示例失败"),
+                AntigravitySendResult(True, "demo"),
+            ]
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=False, sound_enabled=False),
+                Mock(settings_path=root / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), chat,
+            )
+            try:
+                pet._ag_sync_timer.stop()
+                pet._ag_sender = sender
+                pet._ag_mirror_active = True
+                pet._ag_source_app = "antigravity"
+                pet._ag_current_source_id = "demo"
+                pet._ag_db_path = str(root / "demo.db")
+                pet._chat_input.setText("宠物聊天草稿")
+                pet.open_chat_dialog()
+                self.assertFalse(pet._chat_readonly)
+                self.assertTrue(pet._chat_input.isEnabled())
+                self.assertFalse(pet._chat_model_btn.isEnabled())
+                self.assertIn("Antigravity", pet._chat_channel_badge.text())
+                pet._chat_input.setText("-示例草稿")
+                for failed in (True, False):
+                    pet._submit_chat()
+                    worker = pet._ag_send_worker
+                    self.assertIs(worker.parent(), pet)
+                    self.assertFalse(pet._chat_input.isEnabled())
+                    self.assertTrue(worker.wait(2000))
+                    app.processEvents()
+                    self.assertIsNone(pet._ag_send_worker)
+                    self.assertEqual(pet._chat_input.text(), "-示例草稿" if failed else "")
+                    self.assertEqual(pet._ag_error, "示例失败" if failed else "")
+                    self.assertFalse(pet._chat_message_rows)
+                self.assertEqual(pet._ag_poll_requests.get_nowait(), ("refresh", None))
+                self.assertEqual(sender.send_message.call_count, 2)
+                sender.send_message.assert_called_with("demo", "-示例草稿")
+                chat.ask.assert_not_called()
+                self.assertFalse(pet._chat_archive.session_path().exists())
+
+                # 桌面和终端可能有同名库。只保留当前会话，卡片不受短气泡队列上限影响。
+                for i in range(12):
+                    event = SyncEvent("user", "✦", "message", source_id="demo")
+                    pet._ag_sync_state.write("events", {"items": [event]})
+                pet._ag_sync_state.write("events", {"items": [
+                    SyncEvent("assistant", "终端完成", "message", source_id="cli:demo"),
+                    SyncEvent("assistant", "草", "message", source_id="demo"),
+                ]})
+                pet._ag_sync_state.write("events", {"items": [
+                    SyncEvent("assistant", "草稿已收到", "message", replace=True, source_id="demo"),
+                    SyncEvent("user", "下一轮", "message", source_id="demo"),
+                ]})
+                pet._consume_antigravity_changes()
+                self.assertEqual(
+                    [label.text() for label in pet._ag_sync_labels],
+                    ["你：✦"] * 12 + ["草稿已收到", "你：下一轮"],
+                )
+                pet._chat_input.setText("桌面草稿")
+                pet._ag_sync_state.write("status", {
+                    "source_id": "term", "source_app": "antigravity-cli",
+                    "db_path": str(root / "term.db"), "title": "终端",
+                })
+                pet._consume_antigravity_changes()
+                self.assertTrue(pet._chat_readonly)
+                self.assertFalse(pet._chat_input.isEnabled())
+                self.assertIn("CLI", pet._chat_input.placeholderText())
+                pet._chat_input.setText("不可发送")
+                pet._submit_chat()
+                self.assertEqual(sender.send_message.call_count, 2)
+                pet._ag_sync_state.write("status", {
+                    "source_id": "demo", "source_app": "antigravity",
+                    "db_path": str(root / "demo.db"), "title": "桌面",
+                })
+                pet._consume_antigravity_changes()
+                self.assertEqual(pet._chat_input.text(), "桌面草稿")
+                pet._return_to_regular_chat()
+                self.assertEqual(pet._chat_input.text(), "宠物聊天草稿")
+                self.assertTrue(pet._chat_model_btn.isEnabled())
+            finally:
+                if pet._ag_send_worker is not None:
+                    pet._ag_send_worker.wait(2000)
+                pet.close()
+
+    def test_pending_symbol_send_does_not_overwrite_regular_draft_after_stop(self) -> None:
+        from unittest.mock import Mock, patch
+        from PySide6.QtWidgets import QApplication
+        from models.pet_settings import PetSettings
+        from services.antigravity_chat_sender import AntigravityChatSender, AntigravitySendResult
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        entered, resume = threading.Event(), threading.Event()
+        sender = Mock(spec=AntigravityChatSender)
+
+        def send(source_id, content):
+            entered.set()
+            resume.wait(timeout=4)
+            return AntigravitySendResult(False, source_id, "示例失败")
+
+        sender.send_message.side_effect = send
+        sender.cancel.side_effect = resume.set
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=False, sound_enabled=False),
+                Mock(settings_path=Path(tmp) / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), GeminiChatService(),
+            )
+            try:
+                pet._ag_sync_timer.stop()
+                pet._ag_sender = sender
+                pet._ag_mirror_active = True
+                pet._ag_source_app = "antigravity"
+                pet._ag_current_source_id = "demo"
+                path = pet._ag_db_path = str(Path(tmp) / "demo.db")
+                pet._chat_input.setText("普通草稿")
+                pet.open_chat_dialog()
+                pet._chat_input.setText("✦")
+                pet._submit_chat()
+                worker = pet._ag_send_worker
+                self.assertTrue(entered.wait(2))
+                pet._close_bubble_click()
+                pet.stop_antigravity_sync(silent=True)
+                self.assertTrue(worker.wait(1500))
+                app.processEvents()
+                sender.send_message.assert_called_once_with("demo", "✦")
+                self.assertIsNone(pet._ag_send_worker)
+                self.assertEqual(pet._ag_drafts[path][0], "✦")
+                self.assertEqual(pet._chat_input.text(), "普通草稿")
+                self.assertFalse(pet._ag_viewing_sync)
+                self.assertFalse(pet._ag_error)
+            finally:
+                resume.set()
+                pet.close()
+
     def test_old_probe_cannot_overwrite_reconnected_collector(self) -> None:
         from unittest.mock import Mock, patch
 

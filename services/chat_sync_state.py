@@ -19,17 +19,24 @@ class StateLeaf:
 
 
 class ChatSyncState:
-    """单槽叶子集合：同名叶子后写覆盖先写，编号只增不减。"""
+    """状态叶子保留最新快照；事件批次按写入顺序交给界面。"""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._counter = 0
         self._leaves: dict[str, StateLeaf] = {}
+        # 发送后立即复查可能紧跟常规轮询，不能让回复覆盖界面尚未取走的提问。
+        self._pending_events: list[StateLeaf] = []
 
     def write(self, name: str, data: object) -> int:
         with self._lock:
             self._counter += 1
             self._leaves[name] = StateLeaf(self._counter, data)
+            if name == "events":
+                self._pending_events.append(self._leaves[name])
+            elif name == "status" and isinstance(data, dict) and data.get("switched"):
+                # 切换之前尚未消费的事件不能与新目标的状态一起交付。
+                self._pending_events.clear()
             return self._counter
 
     def counters(self) -> dict[str, int]:
@@ -44,11 +51,15 @@ class ChatSyncState:
     def take_since(self, baseline: dict[str, int]) -> list[tuple[str, object]]:
         """返回基线之后变化过的叶子，并就地推进基线。"""
         with self._lock:
-            changes = [
-                (name, leaf.data)
-                for name, leaf in self._leaves.items()
-                if baseline.get(name) != leaf.counter
-            ]
+            changes = []
             for name, leaf in self._leaves.items():
+                if name == "events":
+                    changes.extend(
+                        (name, item.data) for item in self._pending_events
+                        if item.counter > baseline.get(name, 0)
+                    )
+                    self._pending_events.clear()
+                elif baseline.get(name) != leaf.counter:
+                    changes.append((name, leaf.data))
                 baseline[name] = leaf.counter
         return changes

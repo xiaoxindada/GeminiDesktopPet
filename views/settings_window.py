@@ -827,7 +827,7 @@ class SettingsWindow(QWidget):
              lambda: format_model_display_name(self._settings.gemini_model)),
             (self._PAGE_CHAT, "思考强度", "模型推理深度", "对话与模型",
              lambda: format_thinking_level_label(self._settings.thinking_level)),
-            (self._PAGE_CHAT, "实时同步 Antigravity 对话", "新消息实时播报到气泡", "对话与模型",
+            (self._PAGE_CHAT, "实时同步 Antigravity 对话", "桌面端双向对话，CLI 只读播报", "对话与模型",
              lambda: self._on_off(self._settings.chat_sync_enabled)),
             (self._PAGE_STARTUP, "Windows 开机自动启动", "登录后静默启动", "启动与联动",
              lambda: self._on_off(self._startup_enabled())),
@@ -1204,7 +1204,7 @@ class SettingsWindow(QWidget):
         card.add_row(
             self._chk_ag_sync,
             "实时同步 Antigravity 对话",
-            "跟随 Antigravity 当前对话，把新消息实时播报到气泡",
+            "在桌宠中向运行中的 Antigravity 桌面端发送消息，实时播报回复。CLI 仅支持只读同步。",
         )
 
         layout.addStretch(1)
