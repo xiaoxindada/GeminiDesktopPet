@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Iterator, NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 from urllib.parse import quote
 
 from services.app_logger import AppLogger
@@ -28,6 +28,11 @@ _STOPPED_STEP_STATUSES = (4, 6)
 _MAX_CATCHUP_STEPS = 64
 # 只读连接的等锁上限：采集跑在界面线程里，宁可这一拍读不到也不能卡住界面。
 _READ_TIMEOUT = 0.5
+# 桌面端为每个对话单独保存标注，其中的查看时间会在切换窗口或重新聚焦时立即更新。
+_ANNOTATION_MAX_BYTES = 64 * 1024
+_QUOTED_TEXT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.DOTALL)
+_VIEW_TIME = re.compile(r"\blast_user_view_time\s*:?\s*[{<]([^}>]*)[}>]")
+_TIME_FIELD = re.compile(r"\b(seconds|nanos)\s*:\s*(\d{1,19})\b")
 
 
 def _is_wal_header(path: Path) -> bool:
@@ -87,7 +92,37 @@ class RecentConversation(NamedTuple):
     source_app: str
 
 
-def _source_app(path: Path) -> str:
+class ViewedConversation(NamedTuple):
+    """用户在桌面端最近一次查看某个对话的记录。"""
+
+    source_id: str
+    time_ns: int
+    stamp_ns: int  # 标注文件的写入时刻，用于区分查看时间完全相同的两条记录
+    db_path: Path
+
+
+def _parse_view_time(text: str) -> int:
+    """从标注文本取出查看时间（纳秒）；没有或尚未写完整时返回 0。"""
+    # 标题由用户自由命名，先清空引号内容，避免其中的同名文字被当成字段。
+    match = _VIEW_TIME.search(_QUOTED_TEXT.sub('""', text))
+    if match is None:
+        return 0
+    fields = dict(_TIME_FIELD.findall(match.group(1)))
+    return int(fields.get("seconds", 0)) * 1_000_000_000 + int(fields.get("nanos", 0))
+
+
+def last_user_time(conversation: SyncedConversation) -> float:
+    """末条用户提问的时间戳；没有提问或时间未知时返回 0。"""
+    for message in reversed(conversation.messages):
+        if message.role == "user":
+            try:
+                return datetime.strptime(message.time, "%Y-%m-%dT%H:%M:%S").timestamp()
+            except (ValueError, OSError, OverflowError):
+                return 0.0
+    return 0.0
+
+
+def source_app_of(path: Path) -> str:
     # 兼容直接传入应用目录、标准 conversations 子目录及旧的自定义单目录。
     folder = path.parent
     if folder.name.casefold() == "conversations":
@@ -401,15 +436,23 @@ def _build_conversation(
         is_working=is_working,
         has_running_step=running,
         is_completed=is_completed,
-        source_app=_source_app(path),
+        source_app=source_app_of(path),
     )
 
 
 class AntigravityChatSyncService:
     """把 Antigravity 会话库中的对话转成桌宠气泡可展示的事件列表。"""
 
-    def __init__(self, conversation_dirs: Optional[tuple[Path, ...]] = None) -> None:
+    def __init__(
+        self,
+        conversation_dirs: Optional[tuple[Path, ...]] = None,
+        *,
+        blank_page_probe: Optional[Callable[[], Optional[bool]]] = None,
+    ) -> None:
         self._dirs = conversation_dirs or _CONVERSATION_DIRS
+        self._blank_page_probe = blank_page_probe
+        # 标注文件通常有上百个，按 (修改时间, 大小) 缓存，每次只重读刚变动的几个。
+        self._view_cache: dict[str, tuple[tuple[int, int], int]] = {}
 
     @staticmethod
     def read_conversation(path: Path, mtime_ns: int = 0, size: int = 0) -> SyncedConversation:
@@ -584,6 +627,62 @@ class AntigravityChatSyncService:
             if index < top or wal_size > 0
         ]
 
+    def is_blank_page(self) -> Optional[bool]:
+        """桌面端当前是否没有打开任何对话；无法判断时返回 None。"""
+        return self._blank_page_probe() if self._blank_page_probe is not None else None
+
+    def desktop_dir(self) -> Optional[Path]:
+        """桌面端会话目录。首个对话产生前该目录可能尚未建立，应用数据目录存在即视为可用。"""
+        for directory in self._dirs:
+            if (
+                directory.name.casefold() == "conversations"
+                and source_app_of(directory / "_") == "antigravity"
+                and directory.parent.is_dir()
+            ):
+                return directory
+        return None
+
+    def desktop_conversation_path(self, conversation_id: str) -> Optional[Path]:
+        directory = self.desktop_dir()
+        # 标识来自外部回执，只接受单个文件名，不能借此指向其他目录。
+        if directory is None or not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
+            return None
+        return directory / f"{conversation_id}.db"
+
+    def viewed_conversations(self) -> list[ViewedConversation]:
+        """桌面端各对话的最近查看记录，按从新到旧排列；旧版本没有该信息时返回空列表。"""
+        directory = self.desktop_dir()
+        if directory is None:
+            return []
+        viewed = []
+        try:
+            with os.scandir(directory.parent / "annotations") as entries:
+                for entry in entries:
+                    source_id, extension = os.path.splitext(entry.name)
+                    if extension.lower() != ".pbtxt":
+                        continue
+                    try:
+                        stat = entry.stat()
+                        stamp = (stat.st_mtime_ns, stat.st_size)
+                        cached = self._view_cache.get(entry.path)
+                        if cached is None or cached[0] != stamp:
+                            text = (
+                                Path(entry.path).read_text(encoding="utf-8", errors="replace")
+                                if stat.st_size <= _ANNOTATION_MAX_BYTES else ""
+                            )
+                            cached = (stamp, _parse_view_time(text))
+                            self._view_cache[entry.path] = cached
+                    except OSError:
+                        continue
+                    if cached[1]:
+                        viewed.append(ViewedConversation(
+                            source_id, cached[1], stamp[0], directory / f"{source_id}.db"
+                        ))
+        except OSError:
+            return []
+        viewed.sort(key=lambda item: (item.time_ns, item.stamp_ns), reverse=True)
+        return viewed
+
     def newest_path(self) -> Optional[Path]:
         ranked = self._scan()
         return Path(ranked[0][2]) if ranked else None
@@ -616,7 +715,7 @@ class AntigravityChatSyncService:
             return recent
         for _, _, path_str, _ in self._scan():
             path = Path(path_str)
-            app = _source_app(path)
+            app = source_app_of(path)
             if source_app is not None and source_app != app:
                 continue
             try:
@@ -630,6 +729,20 @@ class AntigravityChatSyncService:
         return recent
 
     def latest_conversation(self) -> Optional[SyncedConversation]:
+        """优先返回桌面端当前打开的对话；用户随后在别处有新提问时，以新提问为准。"""
+        active = self._latest_active_conversation()
+        viewed = self.viewed_conversations()
+        if active is None or not viewed or active.db_path == viewed[0].db_path:
+            return active
+        if last_user_time(active) > viewed[0].time_ns / 1e9:
+            return active
+        try:
+            conversation = self.read_conversation(viewed[0].db_path)
+        except (sqlite3.Error, OSError, ValueError):
+            return active
+        return conversation if conversation.messages else active
+
+    def _latest_active_conversation(self) -> Optional[SyncedConversation]:
         for mtime_ns, size, path_str, _wal_size in self._scan():
             path = Path(path_str)
             try:

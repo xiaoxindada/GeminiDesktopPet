@@ -21,11 +21,16 @@ from services.antigravity_chat_sync_service import (
     ConversationCache,
     SyncedConversation,
     SyncedMessage,
+    ViewedConversation,
+    last_user_time,
+    source_app_of,
 )
 from services.app_logger import AppLogger
 from services.chat_sync_state import ChatSyncState
 
 _EXIT_CODE = re.compile(r"(?:exited with code|退出码)\s*(-?\d+)", re.IGNORECASE)
+# 切换目标时一并交给界面的近期消息条数，让聊天面板立即有上下文可看。
+_RECENT_MESSAGES = 12
 _FAILURE_WORDS = ("error", "failed", "denied", "timeout", "timed out", "失败", "拒绝", "超时", "不存在")
 
 
@@ -127,19 +132,23 @@ class AntigravityChatCollector:
         *,
         follow_interval: int = 25,
         scan_interval: int = 5,
+        view_interval: int = 3,
         repeat_cooldown: float = 300.0,
         force_interval: int = 40,
         idle_work_timeout: float = 20.0,
         clock=time.monotonic,
+        wall_clock=time.time,
     ) -> None:
         self._service = service
         self._state = state
         self._follow_interval = max(1, follow_interval)
         self._scan_interval = max(1, min(scan_interval, self._follow_interval))
+        self._view_interval = max(1, view_interval)
         self._force_interval = max(1, force_interval)
         self._idle_work_timeout = max(1.0, float(idle_work_timeout))
         self._cooldown = repeat_cooldown
         self._clock = clock
+        self._wall_clock = wall_clock
         self._lock = threading.RLock()
         self._ticks = 0
         self._path: Optional[str] = None
@@ -149,6 +158,8 @@ class AntigravityChatCollector:
         self._stamp: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._cache: Optional[ConversationCache] = None
         self._snapshot: list[tuple[str, str, str]] = []
+        # 与增量快照同一次读取的会话内容，重新交付目标时使用，避免与后续增量重复。
+        self._conversation: Optional[SyncedConversation] = None
         # 仅追踪建基线后产生新写入的并发会话，避免把历史残留会话误判为工作中。
         self._known_stamps: dict[str, tuple[int, int, int, int]] = {}
         self._known_progress: dict[str, tuple[int, int]] = {}
@@ -161,6 +172,21 @@ class AntigravityChatCollector:
         self._session_active_at: dict[str, float] = {}
         self._published_working: Optional[tuple[str, ...]] = None
         self._shown: dict[tuple[str, str, str], float] = {}
+        # 尚无任何对话时等待首个对话出现。
+        self._discovering = False
+        # 桌面端窗口跟随：各对话已知的查看时间、客户端所在对话，以及等待其内容落库的切换目标。
+        self._seen_views: dict[str, int] = {}
+        self._client_view = ""
+        self._left_view = ""
+        self._entered_at = 0
+        self._pending_view: Optional[ViewedConversation] = None
+        # 本次运行中确实观察到查看时间变化才算可用，宿主不再写入该信息时仍按会话活跃度跟随。
+        self._views_live = False
+        # 客户端停在空对话页；_new_target 表示已通知界面当前没有目标，首条消息应新建对话。
+        self._blank_page = False
+        self._new_target = False
+        # 最近一次切换目标的时刻（系统时间），只有此后的 CLI 提问才能再次改变目标。
+        self._target_since = 0.0
 
     @property
     def is_watching(self) -> bool:
@@ -253,7 +279,11 @@ class AntigravityChatCollector:
             self._working_sessions.clear()
             self._session_active_at.clear()
             self._published_working = None
+            self._discovering = False
+            # 从“未在空页面”开始，客户端此刻若停在空页面，首次轮询就会识别为进入。
+            self._blank_page = self._new_target = False
             self._seed_known_stamps(primary_path=str(conversation.db_path))
+            self._seed_views()
             self._bind(conversation, switched=False)
             if conversation.has_running_step:
                 self._working_sessions.add(conversation.sync_key)
@@ -261,9 +291,80 @@ class AntigravityChatCollector:
             if self._working_sessions:
                 self._publish_working(completed=False)
 
-    def bind_target(self, db_path: Optional[Path]) -> bool:
-        """指定会话时暂停自动切换，传入 None 时立即回到最新有效会话。"""
+    def watch_empty(self) -> None:
+        """宿主机上还没有对话时进入等待，首个对话出现后自动接入。"""
         with self._lock:
+            self.reset()
+            self._seed_views()
+            self._discovering = True
+
+    def _discover_first(self) -> None:
+        conversation = self._service.latest_conversation()
+        if conversation is None:
+            return
+        self._leave_discovery(conversation)
+        self._accept_current_page()
+        self._bind(conversation, switched=True)
+        if self._working_sessions:
+            self._publish_working(completed=False)
+
+    def _leave_discovery(self, conversation: SyncedConversation) -> None:
+        if self._discovering:
+            self._discovering = False
+            self._seed_known_stamps(primary_path=str(conversation.db_path))
+
+    def bind_created(
+        self, conversation_id: str, stop: threading.Event, *, timeout: float = 12.0
+    ) -> bool:
+        """等待刚在宿主机新建的对话落库后接入，并保持当前的跟随方式。
+
+        等待期间不持锁，也不影响连接断开：stop 置位后立即返回。
+        """
+        path = self._service.desktop_conversation_path(conversation_id)
+        if path is None:
+            return False
+        deadline = time.monotonic() + timeout
+        while not stop.is_set():
+            if path.is_file() and self.bind_target(path, manual=self._manual_target):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            stop.wait(min(0.15, remaining))
+        return False
+
+    def _accept_current_page(self) -> None:
+        """刚指定或新建了目标。客户端即使仍停在空页面也不算再次进入，不能立刻把目标清掉。"""
+        self._blank_page = self._service.is_blank_page() is True
+
+    def resume(self) -> None:
+        """界面放弃自己的新对话草稿后，按客户端当前页面恢复显示。"""
+        with self._lock:
+            if self._new_target:
+                self._publish_new_target()
+            else:
+                self._republish()
+
+    def _publish_new_target(self) -> None:
+        self._new_target = True
+        self._target_since = self._wall_clock()
+        self._state.write("status", {"new": True, "manual": self._manual_target, "switched": False})
+
+    def _republish(self) -> None:
+        if self._path is not None:
+            self._poll_primary(force=True)
+            if self._conversation is not None:
+                self._publish_status(self._conversation, switched=False)
+
+    def bind_target(self, db_path: Optional[Path], *, manual: Optional[bool] = None) -> bool:
+        """指定会话时暂停自动切换，传入 None 时立即回到客户端当前的页面或最新的有效会话。"""
+        with self._lock:
+            if db_path is None and self._service.is_blank_page():
+                self._manual_target = False
+                self._blank_page = True
+                self._pending_view = None
+                self._publish_new_target()
+                return True
             try:
                 if db_path is None:
                     conversation = self._service.latest_conversation()
@@ -276,10 +377,13 @@ class AntigravityChatCollector:
                     return False
             except (sqlite3.Error, OSError, ValueError):
                 return False
-            self._manual_target = db_path is not None
+            self._manual_target = db_path is not None if manual is None else manual
+            self._pending_view = None
+            self._leave_discovery(conversation)
+            self._accept_current_page()
             if self._path_key(str(conversation.db_path)) == self._path_key(self._path or ""):
                 # 仅更改跟随方式，保留尚未播报的增量。
-                self._publish_status(conversation, switched=False)
+                self._republish()
             else:
                 self._bind(conversation, switched=True, cache=cache)
             return True
@@ -292,6 +396,7 @@ class AntigravityChatCollector:
             self._stamp = (0, 0, 0, 0)
             self._cache = None
             self._snapshot = []
+            self._conversation = None
             self._known_stamps.clear()
             self._known_progress.clear()
             self._baseline_progress.clear()
@@ -302,13 +407,27 @@ class AntigravityChatCollector:
             self._published_working = None
             self._shown.clear()
             self._ticks = 0
+            self._discovering = False
+            self._seen_views.clear()
+            self._client_view = self._left_view = ""
+            self._entered_at = 0
+            self._pending_view = None
+            self._views_live = False
+            self._blank_page = self._new_target = False
+            self._target_since = 0.0
 
     def poll(self, *, force: bool = False) -> None:
         """采集一次；主会话和并发工作会话按 stat 差量增量读取，无变化不触库。"""
         with self._lock:
-            if self._path is None:
+            if self._path is None and not self._discovering:
                 return
             self._ticks += 1
+            if self._discovering:
+                if force or self._ticks % self._scan_interval == 0:
+                    self._discover_first()
+                return
+            if force or self._ticks % self._view_interval == 0:
+                self._track_client_view()
             if not self._manual_target and not force and self._ticks % self._follow_interval == 0:
                 self._follow_newest()
             if self._ticks % self._scan_interval == 0:
@@ -347,6 +466,7 @@ class AntigravityChatCollector:
         self._known_progress[self._path] = (cache.rows, cache.max_idx)
         self._record_baseline(self._path, (cache.rows, cache.max_idx), conversation.messages)
         self._cache = cache
+        self._conversation = conversation
         self._publish(conversation)
 
     def _scan_other_sessions(self, *, force_probe: bool = False) -> None:
@@ -514,6 +634,7 @@ class AntigravityChatCollector:
             except (sqlite3.Error, OSError, ValueError):
                 cache = None
         self._path = path_str
+        self._target_since = self._wall_clock()
         self._source_id = conversation.sync_key
         self._cache = cache
         self._stamp = self._read_stamp(self._path) or (
@@ -527,6 +648,7 @@ class AntigravityChatCollector:
             self._known_progress[self._path] = (cache.rows, cache.max_idx)
             self._record_baseline(self._path, (cache.rows, cache.max_idx), conversation.messages)
         self._snapshot = _signature(conversation.messages)
+        self._conversation = conversation
         if switched:
             if _is_conversation_working(conversation):
                 self._working_sessions.add(conversation.sync_key)
@@ -543,6 +665,7 @@ class AntigravityChatCollector:
         self._publish_status(conversation, switched=switched)
 
     def _publish_status(self, conversation: SyncedConversation, *, switched: bool) -> None:
+        self._new_target = False
         self._state.write(
             "status",
             {
@@ -552,13 +675,105 @@ class AntigravityChatCollector:
                 "db_path": str(conversation.db_path),
                 "manual": self._manual_target,
                 "switched": switched,
+                "recent": self._recent_events(conversation),
             },
         )
+
+    def _recent_events(self, conversation: SyncedConversation) -> list[SyncEvent]:
+        """近期的提问与回复。仅供聊天面板补上下文，不进入气泡播报。"""
+        messages = [message for message in conversation.messages if message.kind == "message"]
+        return [
+            self._event(message, source_id=conversation.sync_key)
+            for message in messages[-_RECENT_MESSAGES:]
+        ]
+
+    def _seed_views(self) -> None:
+        viewed = self._service.viewed_conversations()
+        self._seen_views = {item.source_id: item.time_ns for item in viewed}
+        self._client_view = viewed[0].source_id if viewed else ""
+        self._left_view = ""
+        self._entered_at = 0
+        self._pending_view = None
+        self._views_live = False
+
+    def _track_client_view(self) -> None:
+        """识别用户在桌面端切换到的对话，仅切换窗口、没有新消息时也能跟随。
+
+        从 A 切到 B 时，客户端用同一时刻更新 A 和 B；重新聚焦窗口只更新当前对话；
+        全部标为已读会一次更新多个。因此不能只取时间最大的一条，要先排除客户端原来所在的对话。
+        """
+        # 离开对话回到空页面与重新聚焦窗口写入的记录完全相同，只能借助窗口标题区分。
+        blank = self._service.is_blank_page()
+        entered_blank = blank is True and not self._blank_page
+        if blank is not None:
+            self._blank_page = blank
+        updated = [
+            item for item in self._service.viewed_conversations()
+            if item.time_ns > self._seen_views.get(item.source_id, 0)
+        ]
+        self._seen_views.update((item.source_id, item.time_ns) for item in updated)
+        # A、B 的文件先后落盘，可能先读到 B；随后才出现的 A 仍属于同一次切换，不能再切回去。
+        changed = [
+            item for item in updated
+            if item.source_id != self._left_view or item.time_ns != self._entered_at
+        ]
+        if changed:
+            self._views_live = True
+            newest = [item for item in changed if item.time_ns == changed[0].time_ns]
+            entered = [item for item in newest if item.source_id != self._client_view]
+            left_current = any(item.source_id == self._client_view for item in changed)
+            # 两次检查之间连续切换时会同时看到两个陌生对话，但原对话必然也有更新；否则就是批量标为已读。
+            bulk_read = len(entered) > 2 or (
+                len(entered) == 2 and bool(self._client_view) and not left_current
+            )
+            if not bulk_read:
+                target = (entered or newest)[0]
+                if target.source_id != self._client_view:
+                    self._left_view, self._client_view = self._client_view, target.source_id
+                    self._entered_at = target.time_ns
+                self._pending_view = target
+        if entered_blank:
+            self._pending_view = None
+            if not self._manual_target:
+                self._publish_new_target()
+        elif not self._blank_page:
+            # 标题可能晚于查看记录更新，仍显示空页面时先保留目标，离开后再跟随。
+            self._follow_pending_view()
+
+    def _follow_pending_view(self) -> None:
+        view = self._pending_view
+        if view is None or self._manual_target:
+            return
+        path_str = str(view.db_path)
+        if self._path_key(path_str) == self._path_key(self._path or ""):
+            self._pending_view = None
+            self._target_since = self._wall_clock()
+            if self._new_target:
+                # 从空页面回到原来的对话，路径没变但界面需要退出新对话状态。
+                self._republish()
+            return
+        # 刚新建的对话可能还没写入内容，保留目标等下一次检查。
+        if not view.db_path.is_file():
+            return
+        peer = self._peers.get(path_str)
+        try:
+            conversation, cache = self._service.read_incremental(
+                view.db_path, peer.cache if peer else None
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            return
+        if not conversation.messages:
+            return
+        self._pending_view = None
+        self._bind(conversation, switched=True, cache=cache)
 
     def _follow_newest(self) -> None:
         """在 Antigravity 里新建对话或切回旧对话发新消息后自动切换。"""
         # 新建的空库或临时损坏的库不能挡住下一条有效对话。
         for newest in self._service.candidate_paths(12):
+            # 已能识别客户端窗口时，桌面端只跟随窗口，后台任务和子对话的写入不再抢占目标。
+            if (self._views_live or self._blank_page) and source_app_of(newest) == "antigravity":
+                continue
             if self._path_key(str(newest)) == self._path_key(self._path or ""):
                 return
             try:
@@ -568,6 +783,9 @@ class AntigravityChatCollector:
             if conversation.messages:
                 break
         else:
+            return
+        # CLI 没有窗口信息，以切换之后的新提问为准，避免它持续输出时与桌面端来回切换。
+        if (self._views_live or self._blank_page) and 0 < last_user_time(conversation) <= int(self._target_since):
             return
         newest_key = self._path_key(str(newest))
         cur_prog = (cache.rows, cache.max_idx)

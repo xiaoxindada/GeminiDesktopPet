@@ -38,8 +38,8 @@ def _step_time(seconds: int) -> bytes:
     return _bytes_field(5, _bytes_field(1, _int_field(1, seconds)))
 
 
-def _user(text: str) -> bytes:
-    return _bytes_field(19, _bytes_field(2, text.encode())) + _step_time(1794541874)
+def _user(text: str, seconds: int = 1794541874) -> bytes:
+    return _bytes_field(19, _bytes_field(2, text.encode())) + _step_time(seconds)
 
 
 def _assistant(text: str, thinking: str = "") -> bytes:
@@ -802,6 +802,208 @@ class TestAntigravityChatCollector(unittest.TestCase):
         self.assertEqual(collector.working_ids, ())
         self.assertEqual(changes["work"]["active_ids"], [])
         self.assertFalse(changes["work"]["completed"])
+
+
+class TestClientWindowFollow(unittest.TestCase):
+    """标注文件的写入方式取自桌面端实际行为：切换时同一时刻更新新旧两个对话，聚焦时只更新当前对话。"""
+
+    BASE = 1_800_000_000
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.desktop = root / "antigravity" / "conversations"
+        self.cli = root / "antigravity-cli" / "conversations"
+        self.annotations = root / "antigravity" / "annotations"
+        for folder in (self.desktop, self.cli, self.annotations):
+            folder.mkdir(parents=True)
+        self.now = float(self.BASE)
+        self._stamp = self.BASE
+        self.blank: bool | None = None
+        self.service = AntigravityChatSyncService(
+            (self.desktop, self.cli), blank_page_probe=lambda: self.blank
+        )
+        self.state = ChatSyncState()
+        self.collector = AntigravityChatCollector(
+            self.service, self.state, follow_interval=1, view_interval=1,
+            clock=lambda: 0.0, wall_clock=lambda: self.now,
+        )
+        self.baseline: dict[str, int] = {}
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _touch(self, path: Path) -> None:
+        self._stamp += 1
+        os.utime(path, (self._stamp, self._stamp))
+
+    def _conversation(self, name: str, folder: Path | None = None) -> Path:
+        path = (folder or self.desktop) / f"{name}.db"
+        _create_db(path, [(0, 14, b"", _user(name)), (1, 15, b"", _assistant("完成"))])
+        self._touch(path)
+        return path
+
+    def _append(self, path: Path, step_type: int, payload: bytes) -> None:
+        connection = sqlite3.connect(path)
+        try:
+            connection.execute(
+                "insert into steps select max(idx) + 1, ?, ?, ? from steps", (step_type, b"", payload)
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        self._touch(path)
+
+    def _view(self, offset: int, *names: str, title: str = "示例") -> None:
+        for name in names:
+            path = self.annotations / f"{name}.pbtxt"
+            path.write_text(
+                f'title:"{title}"  last_user_view_time:{{seconds:{self.BASE + offset}  nanos:5000000}}',
+                encoding="utf-8",
+            )
+            self._touch(path)
+        self.now = float(self.BASE + offset)
+
+    def _watch(self, viewed: str) -> None:
+        for name in ("a", "b", "c"):
+            self._conversation(name)
+        self._view(10, viewed)
+        conversation = self.service.latest_conversation()
+        self.assertEqual(conversation.source_id, viewed)
+        self.collector.watch(conversation)
+        self.state.take_since(self.baseline)
+
+    def _target(self) -> str:
+        """轮询一次，返回新切换到的对话；没有切换时为空串。"""
+        self.collector.poll()
+        return dict(self.state.take_since(self.baseline)).get("status", {}).get("source_id", "")
+
+    def test_switching_window_follows_without_new_messages(self) -> None:
+        self._watch("a")
+        self._view(20, "a", "b")
+        self.collector.poll()
+        changes = dict(self.state.take_since(self.baseline))
+        self.assertNotIn("events", changes, "历史只供聊天面板显示，不重播到气泡")
+        status = changes["status"]
+        self.assertEqual((status["source_id"], status["switched"], status["manual"]), ("b", True, False))
+        self.assertEqual([event.text for event in status["recent"]], ["b", "完成"])
+        self._view(30, "b")
+        self.assertEqual(self._target(), "", "重新聚焦窗口不算切换")
+
+        # 两个文件先后落盘，无论先读到哪一个，最终都停在新进入的对话。
+        self._view(40, "b")
+        self.assertEqual(self._target(), "")
+        self._view(40, "a")
+        self.assertEqual(self._target(), "a")
+        self._view(50, "b")
+        self.assertEqual(self._target(), "b")
+        self._view(50, "a")
+        self.assertEqual(self._target(), "")
+        self._view(55, "b")
+        self.assertEqual(self._target(), "")
+
+        self._view(60, "a", "c")
+        self.assertEqual(self._target(), "", "批量标为已读不算切换")
+        # 两次轮询之间连续切换 b → a → c。
+        self._view(70, "b")
+        self._view(80, "a", "c")
+        self.assertEqual(self._target(), "c")
+
+    def test_pinned_target_ignores_window_until_auto_follow_resumes(self) -> None:
+        self._watch("a")
+        self.assertTrue(self.collector.bind_target(self.desktop / "b.db"))
+        self.state.take_since(self.baseline)
+        self._view(20, "a", "c")
+        self.assertEqual(self._target(), "")
+        self.assertTrue(self.collector.bind_target(None))
+        status = dict(self.state.take_since(self.baseline))["status"]
+        self.assertEqual((status["source_id"], status["manual"]), ("c", False))
+
+    def test_background_writes_do_not_steal_but_new_cli_prompt_does(self) -> None:
+        terminal = self._conversation("term", self.cli)
+        self._watch("a")
+        self._view(20, "a", "b")
+        self.assertEqual(self._target(), "b")
+        self._append(self.desktop / "c.db", 15, _assistant("后台任务输出"))
+        self.assertEqual(self._target(), "")
+        self._append(terminal, 14, _user("终端提问", self.BASE + 30))
+        self.now = float(self.BASE + 31)
+        self.assertEqual(self._target(), "term")
+        # 回到桌面端窗口后，终端继续输出不能再把目标抢回去。
+        self._view(40, "b")
+        self.assertEqual(self._target(), "b")
+        self._append(terminal, 15, _assistant("终端仍在输出"))
+        self.assertEqual(self._target(), "")
+
+    def test_title_text_is_not_a_field_and_unsaved_conversation_is_awaited(self) -> None:
+        self._watch("a")
+        forged = "last_user_view_time:{seconds:9999999999} \\\""
+        self._view(5, "c", title=forged)
+        self.assertEqual(self.service.viewed_conversations()[0].source_id, "a")
+        self._view(20, "d")
+        self.assertEqual(self._target(), "")
+        self._conversation("d")
+        self.assertEqual(self._target(), "d")
+
+    def _status(self) -> dict:
+        self.collector.poll()
+        return dict(self.state.take_since(self.baseline)).get("status", {})
+
+    def test_blank_page_clears_target_until_a_conversation_is_opened(self) -> None:
+        self._watch("a")
+        # 离开 a 回到空页面：查看记录先写入，标题随后才更新。
+        self._view(20, "a")
+        self.assertEqual(self._status(), {})
+        self.blank = True
+        self.assertTrue(self._status()["new"])
+        self._append(self.desktop / "c.db", 15, _assistant("后台任务输出"))
+        self.assertEqual(self._status(), {})
+        # 重新打开同一个对话：标题还没更新时先等待，更新后恢复原目标。
+        self._view(30, "a")
+        self.assertEqual(self._status(), {})
+        self.blank = False
+        status = self._status()
+        self.assertEqual((status.get("new"), status["source_id"]), (None, "a"))
+
+        self.blank = True
+        self.assertTrue(self._status()["new"])
+        # 桌宠新建的对话不会因为客户端仍停在空页面而被清掉。
+        self._conversation("created")
+        self.assertTrue(self.collector.bind_created("created", threading.Event(), timeout=0))
+        self.assertEqual(self._status()["source_id"], "created")
+        self.assertEqual(self._status(), {})
+        # 手动选回自动跟随时，仍以客户端当前的空页面为准。
+        self.assertTrue(self.collector.bind_target(None))
+        self.assertTrue(self._status()["new"])
+        self.assertTrue(self.collector.bind_target(self.desktop / "b.db"))
+        self.assertEqual(self._status()["source_id"], "b")
+        self.blank = None
+        self.assertEqual(self._status(), {})
+
+    def test_starting_on_blank_page_does_not_bind_last_conversation(self) -> None:
+        self.blank = True
+        self._watch("a")
+        self.assertTrue(self._status()["new"])
+
+    def test_empty_host_adopts_created_or_first_conversation(self) -> None:
+        stop = threading.Event()
+        self.assertIsNone(self.service.latest_conversation())
+        for name, adopt in (
+            ("created", lambda: self.collector.bind_created("created", stop, timeout=0)),
+            ("first", lambda: self.collector.poll(force=True)),
+        ):
+            with self.subTest(name):
+                self.collector.watch_empty()
+                adopt()
+                self.assertEqual(self.state.take_since(self.baseline), [])
+                self.assertFalse(self.collector.is_watching)
+                path = self._conversation(name)
+                adopt()
+                status = dict(self.state.take_since(self.baseline))["status"]
+                self.assertEqual((status["source_id"], status["manual"]), (name, False))
+                self.assertEqual(status["recent"][0].text, name)
+                path.unlink()
+        self.assertFalse(self.collector.bind_created("../first", stop, timeout=0))
 
 
 class TestSyncBubbleChatIsolation(unittest.TestCase):

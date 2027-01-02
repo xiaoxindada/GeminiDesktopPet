@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import re
 from typing import Callable, Iterable, Optional
 
 import psutil
@@ -31,6 +32,10 @@ _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 _user32.GetWindow.restype = wintypes.HWND
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+# 桌面端打开对话时，标题以对话名开头（未命名的对话也有占位名）；没有打开对话时只剩产品名。
+_ANTIGRAVITY_BLANK_TITLE = re.compile(r"Antigravity(?: \(WSL: .*\))?")
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -117,6 +122,36 @@ def _collect_visible_main_window_pids() -> set[int]:
 
 class FollowedAppProbe:
     """无 UI 依赖的目标进程探测与启停跳变状态机。"""
+
+    @staticmethod
+    def is_antigravity_blank_page() -> Optional[bool]:
+        """桌面端最近使用的窗口是否停在没有打开对话的页面；窗口不存在或已隐藏时返回 None。"""
+        title: Optional[str] = None
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            nonlocal title
+            try:
+                if not _user32.IsWindowVisible(hwnd) or _user32.GetWindow(hwnd, _GW_OWNER):
+                    return True
+                buffer = ctypes.create_unicode_buffer(256)
+                if not _user32.GetWindowTextW(hwnd, buffer, len(buffer)):
+                    return True
+                pid = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                # 标题可以与其他软件相同，必须核对进程名。枚举按前后层级进行，首个匹配即最近使用的窗口。
+                name = psutil.Process(pid.value).name().lower()
+                if name == f"{ANTIGRAVITY_PROCESS_NAME.lower()}.exe":
+                    title = buffer.value
+                    return False
+            except Exception:
+                pass
+            return True
+
+        try:
+            _user32.EnumWindows(_WNDENUMPROC(_callback), 0)
+        except Exception:
+            return None
+        return None if title is None else _ANTIGRAVITY_BLANK_TITLE.fullmatch(title) is not None
 
     @staticmethod
     def sample_antigravity_activity() -> AppActivitySnapshot:
