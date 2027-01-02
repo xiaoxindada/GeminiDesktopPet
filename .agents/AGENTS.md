@@ -40,6 +40,7 @@ Assisted-by: <当前模型的代号名称>
 1. **只支持官方 API Key**：联网聊天与模型获取仅通过用户填写的 Gemini API Key 调用 Google 官方接口。不得恢复 OAuth 授权、浏览器登录、本地凭据发现或 CLI 聊天通道。
 2. **禁止反向代理实现**：不得使用反向代理、中转服务或内部接口实现聊天与模型获取。
 3. **禁止 OAuth 实现**：禁止加入 OAuth 授权代码相关代码。 
+4. **Antigravity 实时对话**：普通宠物联网聊天仍仅支持官方 API Key。双向同步通过官方 Sidecar（`agentapi`）与本机运行中的 Antigravity App 协作，仅用于本地应用联动，不得用作绕过 API Key 的聊天通道。
 
 # README 文档规则
 1. README中介绍功能时候不要解释细节要用简明的语言描述。
