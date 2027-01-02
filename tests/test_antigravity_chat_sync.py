@@ -59,6 +59,23 @@ def _tool(command: str, output: str, summary: str = "查看状态") -> tuple[byt
     return metadata, payload
 
 
+def _user_images(text: str, *paths: str) -> bytes:
+    attachments = b"".join(
+        _bytes_field(9, _bytes_field(1, b"image/png") + _bytes_field(5, path.encode())) for path in paths
+    )
+    return _bytes_field(19, _bytes_field(2, text.encode()) + attachments) + _step_time(1794541874)
+
+
+def _generated_image(status: int, uri: str = "") -> tuple[bytes, bytes]:
+    """生成图片的工具步骤；status 为 2 时仍在执行，尚无结果。"""
+    metadata = _bytes_field(4, _bytes_field(2, b"generate_image"))
+    result = _bytes_field(1, b"done" if uri else b"")
+    if uri:
+        media = _bytes_field(1, uri.encode()) + _bytes_field(2, b"image/png")
+        result += _bytes_field(3, _bytes_field(10, _bytes_field(2, media)))
+    return metadata, _int_field(4, status) + _bytes_field(140, _bytes_field(2, result))
+
+
 def _create_db(path: Path, rows: list[tuple]) -> None:
     connection = sqlite3.connect(path)
     try:
@@ -217,6 +234,52 @@ class TestAntigravityChatSync(unittest.TestCase):
         user = _bytes_field(19, _bytes_field(2, text.encode()))
         messages, _ = _decode_step(14, b"", user, set())
         self.assertEqual(messages[0].text, text)
+
+    def test_only_local_images_are_split_from_text(self) -> None:
+        from services.chat_images import split_local_images
+
+        text = (
+            "前文\n\n![表情](<C:/Example/a b.png>)\n\n"
+            "![图](file:///C:/Example/%E5%9B%BE.JPG)\n\n后文"
+        )
+        self.assertEqual(
+            split_local_images(text), ("前文\n\n后文", ("C:/Example/a b.png", "C:/Example/图.JPG"))
+        )
+        # 逐字写入时末尾的半截语法先不显示。
+        self.assertEqual(split_local_images("稍等\n![表情](<C:/Exam"), ("稍等", ()))
+        # 网络地址、共享目录、非图片文件和代码示例都不读取，原文保留。
+        for kept in (
+            "![x](https://example.com/a.png)",
+            "![x](//server/share/a.png)",
+            "![x](<\\\\server\\share\\a.png>)",
+            "![x](file://server/share/a.png)",
+            "![x](<C:/Example/run.exe>)",
+            "`![x](C:/Example/a.png)`",
+            "```\n![x](C:/Example/a.png)\n```",
+            "[a.png](file:///C:/Example/a.png)",
+        ):
+            self.assertEqual(split_local_images(kept), (kept, ()), kept)
+
+    def test_image_only_question_is_kept_but_not_used_as_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.db"
+            _create_db(path, [
+                (0, 14, b"", _user_images("", "C:/Example/a.png", "C:/Example/b.png")),
+                (1, 15, b"", _assistant("![表情](<C:/Example/c.png>)")),
+                (2, 14, b"", _user("文字提问")),
+            ])
+            service = AntigravityChatSyncService((Path(tmp),))
+            conversation = service.read_conversation(path)
+            self.assertEqual(
+                [(m.role, m.text, m.images) for m in conversation.messages],
+                [
+                    ("user", "", ("C:/Example/a.png", "C:/Example/b.png")),
+                    ("assistant", "", ("C:/Example/c.png",)),
+                    ("user", "文字提问", ()),
+                ],
+            )
+            self.assertEqual(conversation.title, "文字提问")
+            self.assertEqual(service.list_recent_conversations(source_app=None)[0].title, "文字提问")
 
     def test_repeated_thinking_text_is_collapsed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +466,21 @@ class TestAntigravityChatCollector(unittest.TestCase):
         items = self._changes()["events"]["items"]
         self.assertEqual([event.text for event in items], ["回答完成", "问题二"])
         self.assertEqual([event.replace for event in items], [True, False])
+
+    def test_parallel_generated_images_are_emitted_out_of_order(self) -> None:
+        for idx in (1, 2):
+            self._write("insert into steps values (?, 132, ?, ?)", (idx, *_generated_image(2)))
+        self._changes()
+        # 先发起的一张后完成，仍要补进播报，且各只出现一次。
+        for idx in (2, 1):
+            self._write(
+                "update steps set step_payload = ? where idx = ?",
+                (_generated_image(3, f"file:///C:/Example/{idx}.png")[1], idx),
+            )
+            items = self._changes()["events"]["items"]
+            self.assertEqual(
+                [event.images for event in items if event.kind == "image"], [(f"C:/Example/{idx}.png",)]
+            )
 
     def test_identical_tool_notice_is_suppressed_within_cooldown(self) -> None:
         metadata, payload = _tool("run_command", "Command exited with code 0. Command output: ok")
@@ -1236,6 +1314,89 @@ class TestSyncBubbleChatIsolation(unittest.TestCase):
             finally:
                 if pet._ag_send_worker is not None:
                     pet._ag_send_worker.wait(2000)
+                pet.close()
+
+    def test_images_are_shown_in_bubble_and_chat_cards(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+
+        from models.pet_settings import PetSettings
+        from services.antigravity_chat_collector import SyncEvent
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.chat_image_strip import _ImageThumb
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            root = Path(tmp)
+            image = QImage(1600, 900, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.cyan)
+            shot = str(root / "shot.png")
+            self.assertTrue(image.save(shot))
+            chat = Mock(spec=GeminiChatService)
+            chat.get_api_error.return_value = ""
+            chat.resolve_chat_provider.return_value = ""
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=False, sound_enabled=False),
+                Mock(settings_path=root / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), chat,
+            )
+            try:
+                pet.show()
+                pet._frame_timer.stop()
+                pet._ag_sync_timer.stop()
+                pet._ag_mirror_active = True
+                pet._ag_source_app = "antigravity"
+                pet._ag_current_source_id = "a"
+
+                pet._show_sync_event(SyncEvent("assistant", "看图", "message", source_id="a"))
+                app.processEvents()
+                text_height = pet._speech_bubble.height()
+                pet._show_sync_event(SyncEvent(
+                    "assistant", "看图", "message", source_id="a", replace=True, images=(shot,)
+                ))
+                app.processEvents()
+                thumb = pet._bubble_images.findChild(_ImageThumb)
+                self.assertTrue(thumb.isVisible())
+                self.assertAlmostEqual(thumb.width() / thumb.height(), 16 / 9, delta=0.15)
+                self.assertGreater(pet._speech_bubble.height(), text_height + 100)
+                # 只有图片的消息不留空白文字行；换回普通台词后不残留图片。
+                pet._show_sync_event(SyncEvent("assistant", "", "image", source_id="a", images=(shot,)))
+                self.assertTrue(pet._bubble_text_lbl.isHidden())
+                self.assertFalse(pet._bubble_images.isHidden())
+                pet._hide_speech_bubble()
+                pet.show_bubble("普通台词", 3.0, force=True)
+                self.assertFalse(pet._bubble_text_lbl.isHidden())
+                self.assertTrue(pet._bubble_images.isHidden())
+
+                pet.open_chat_dialog()
+                for event in (
+                    SyncEvent("user", "", "message", source_id="a", images=(shot,)),
+                    SyncEvent("system", "generate_image", "tool", source_id="a"),
+                    SyncEvent("assistant", "画好", "message", source_id="a"),
+                    SyncEvent(
+                        "assistant", "画好了", "message", source_id="a", replace=True,
+                        images=(shot, str(root / "missing.png")),
+                    ),
+                ):
+                    pet._show_sync_event(event)
+                app.processEvents()
+                self.assertEqual(len(pet._ag_sync_labels), 3)
+                self.assertTrue(pet._ag_sync_labels[0].isHidden())
+                self.assertIsNone(pet._ag_sync_strips[1])
+                self.assertEqual(pet._ag_sync_labels[2].text(), "画好了")
+                # 读不到的图片以文字说明代替，不影响其余图片。
+                strip = pet._ag_sync_strips[2]
+                self.assertEqual(len(strip.findChildren(_ImageThumb)), 1)
+                self.assertEqual(strip._layout.count(), 2)
+                self.assertLessEqual(strip.width(), pet._bubble_scroll.viewport().width())
+            finally:
                 pet.close()
 
     def test_sidecar_input_routing_draft_and_cli_isolation(self) -> None:

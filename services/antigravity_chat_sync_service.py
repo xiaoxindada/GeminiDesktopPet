@@ -13,6 +13,7 @@ from typing import Callable, Iterator, NamedTuple, Optional
 from urllib.parse import quote
 
 from services.app_logger import AppLogger
+from services.chat_images import local_image_path, split_local_images
 
 _CONVERSATION_DIRS = (
     Path.home() / ".gemini" / "antigravity" / "conversations",
@@ -26,6 +27,11 @@ _TERMINAL_STEP_STATUSES = (0, 3, 4, 5, 6, 7)
 _STOPPED_STEP_STATUSES = (4, 6)
 # 一次追赶的步数上限：落后太多说明中间被大改过，重新全解比逐段拼更稳。
 _MAX_CATCHUP_STEPS = 64
+# 同时生成多张图片时，先发起的可能后完成。增量读取时在最近这些步骤里找未完成的一并重解。
+_IMAGE_TOOL = "generate_image"
+_IMAGE_LOOKBACK = 16
+# 直接展示给用户的内容；其余类型是思考、工具等过程信息。
+CHAT_KINDS = ("message", "image")
 # 只读连接的等锁上限：采集跑在界面线程里，宁可这一拍读不到也不能卡住界面。
 _READ_TIMEOUT = 0.5
 # 桌面端为每个对话单独保存标注，其中的查看时间会在切换窗口或重新聚焦时立即更新。
@@ -60,6 +66,7 @@ class SyncedMessage:
     text: str
     time: str
     kind: str = "message"
+    images: tuple[str, ...] = ()  # 随消息显示的本机图片路径
 
 
 def sync_source_key(source_id: str, source_app: str) -> str:
@@ -190,8 +197,8 @@ def _iter_fields(data: bytes) -> Iterator[tuple[int, int, object]]:
             return
 
 
-def _path_text(payload: bytes, path: tuple[int, ...]) -> Optional[str]:
-    """按字段路径逐层取值并解成 UTF-8 文本。"""
+def _path_values(payload: bytes, path: tuple[int, ...]) -> list[bytes]:
+    """按字段路径逐层取出全部长度前缀值。"""
     current: list[bytes] = [payload]
     for field in path:
         next_level: list[bytes] = []
@@ -201,8 +208,13 @@ def _path_text(payload: bytes, path: tuple[int, ...]) -> Optional[str]:
                     next_level.append(value)
         current = next_level
         if not current:
-            return None
-    for data in current:
+            break
+    return current
+
+
+def _path_text(payload: bytes, path: tuple[int, ...]) -> Optional[str]:
+    """按字段路径逐层取值并解成 UTF-8 文本。"""
+    for data in _path_values(payload, path):
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -210,6 +222,23 @@ def _path_text(payload: bytes, path: tuple[int, ...]) -> Optional[str]:
         if text.strip():
             return text
     return None
+
+
+def _payload_images(
+    payload: bytes, path: tuple[int, ...], *, mime_field: int, target_field: int
+) -> tuple[str, ...]:
+    """取出附件列表里的本机图片路径。"""
+    images: list[str] = []
+    try:
+        for entry in _path_values(payload, path):
+            mime = _path_text(entry, (mime_field,)) or ""
+            image = local_image_path(_path_text(entry, (target_field,)) or "")
+            if image is not None and mime.startswith("image/"):
+                images.append(image)
+    except ValueError:
+        # 不同工具会在同一位置存放其他格式的数据，解不开只代表没有图片，不能丢掉整个步骤。
+        pass
+    return tuple(dict.fromkeys(images))
 
 
 def _step_time(payload: bytes) -> str:
@@ -280,9 +309,11 @@ def _decode_step(
     produced: list[SyncedMessage] = []
     added: list[str] = []
     if step_type == 14:
-        text = _path_text(raw_payload, (19, 2)) or _path_text(raw_payload, (19, 3))
-        if text and text.strip():
-            produced.append(SyncedMessage("user", text.strip(), time))
+        text = (_path_text(raw_payload, (19, 2)) or _path_text(raw_payload, (19, 3)) or "").strip()
+        images = _payload_images(raw_payload, (19, 9), mime_field=1, target_field=5)
+        # 可以只发图片、不写文字。
+        if text or images:
+            produced.append(SyncedMessage("user", text, time, images=images))
     elif step_type == 15:
         thinking = _path_text(raw_payload, (20, 3))
         if thinking and thinking.strip():
@@ -294,12 +325,17 @@ def _decode_step(
                 added.append(cleaned)
                 produced.append(SyncedMessage("system", cleaned, time, "thinking"))
         answer = _path_text(raw_payload, (20, 1)) or _path_text(raw_payload, (20, 8))
-        if answer and answer.strip():
-            produced.append(SyncedMessage("assistant", answer.strip(), time))
+        answer, images = split_local_images((answer or "").strip())
+        if answer or images:
+            produced.append(SyncedMessage("assistant", answer, time, images=images))
     elif step_type == _TOOL_STEP_TYPE:
         event = _tool_event(raw_metadata, raw_payload, time)
         if event is not None:
             produced.append(event)
+        # 生成的图片单独成条，不混进工具输出；读取图片等中间过程不在这个字段里，不会刷屏。
+        images = _payload_images(raw_payload, (140, 2, 3, 10, 2), mime_field=2, target_field=1)
+        if images:
+            produced.append(SyncedMessage("assistant", "", time, "image", images))
     return produced, added
 
 
@@ -319,6 +355,19 @@ def _payload_status(payload: object) -> int:
 def _is_running_step_status(status: int) -> bool:
     """除明确终态与未指定外，其余状态（PENDING/RUNNING/GENERATING 等）均视为活跃运行中。"""
     return status not in _TERMINAL_STEP_STATUSES
+
+
+def _reusable_prefix(
+    steps: list[tuple[int, int, int, list[SyncedMessage], tuple[str, ...]]],
+) -> int:
+    """增量读取可以沿用的步数。末步随时会续写，之前仍在生成的图片也要重解才能拿到结果。"""
+    for position in range(max(0, len(steps) - _IMAGE_LOOKBACK), len(steps)):
+        _idx, _st_type, status, produced, _added = steps[position]
+        if _is_running_step_status(status) and any(
+            message.kind == "tool" and message.text.startswith(_IMAGE_TOOL) for message in produced
+        ):
+            return position
+    return len(steps) - 1
 
 
 def _compute_work_state(
@@ -412,7 +461,9 @@ def _build_conversation(
     messages: list[SyncedMessage] = []
     for _idx, _st_type, _st_status, produced, _added in steps:
         messages.extend(produced)
-    first_user = next((message.text for message in messages if message.role == "user"), "")
+    first_user = next(
+        (message.text for message in messages if message.role == "user" and message.text), ""
+    )
     title = _title(first_user)
     running = (
         has_running_step
@@ -514,8 +565,9 @@ class AntigravityChatSyncService:
                 and total - cache.rows <= _MAX_CATCHUP_STEPS
             )
             if reusable:
-                # 从最后一个已解析的 idx 开始重解：它可能就是被原地改写的助手回复。
-                start = cache.steps[-1][0]
+                # 从第一个可能变动的步骤开始重解，通常就是被原地改写的末条助手回复。
+                keep = _reusable_prefix(cache.steps)
+                start = cache.steps[keep][0]
                 rows, has_running, has_status_col = _query_steps(connection, start_idx=start)
             else:
                 rows, has_running, has_status_col = _query_steps(connection)
@@ -532,7 +584,7 @@ class AntigravityChatSyncService:
 
         seen_thinking: set[str] = set()
         if reusable:
-            prefix = cache.steps[:-1]
+            prefix = cache.steps[:keep]
             # 重建「被重解区间之前」的去重集合，否则思考会被重复收进去。
             for _idx, _st_type, _st_status, _produced, added in prefix:
                 seen_thinking.update(added)
@@ -701,7 +753,8 @@ class AntigravityChatSyncService:
                         messages, _ = _decode_step(step_type, None, payload, set())
                     except ValueError:
                         continue
-                    if messages:
+                    # 只有图片的提问没有可用作标题的文字，继续找下一条。
+                    if messages and (messages[0].text or step_type != 14):
                         return _title(messages[0].text if step_type == 14 else "")
             return None
         finally:

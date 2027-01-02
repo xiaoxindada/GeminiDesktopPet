@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty, Queue
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from PySide6.QtCore import (
     QEvent,
@@ -95,7 +95,7 @@ from services.antigravity_chat_collector import AntigravityChatCollector, SyncEv
 from services.antigravity_chat_sender import AntigravityChatSender, AntigravitySendResult
 from services.antigravity_sidecar_bridge import CREATE_UNCERTAIN, UNCERTAIN
 from services.antigravity_chat_sync_service import (
-    AntigravityChatSyncService, RecentConversation, SyncedConversation, sync_source_key,
+    CHAT_KINDS, AntigravityChatSyncService, RecentConversation, SyncedConversation, sync_source_key,
 )
 from services.app_logger import AppLogger
 from services.chat_history_service import ChatHistoryService
@@ -137,6 +137,7 @@ from services.win32_ipc import (
     set_window_topmost,
 )
 from themes import STARLIGHT_MENU_QSS
+from views.chat_image_strip import ChatImageStrip
 
 
 # Win32 tool-window style helper.
@@ -153,6 +154,8 @@ _DEFAULT_BUBBLE_TEXT_QSS = (
 # 采集和刷新都压在百毫秒级，靠「只解尾部步骤」把开销hold住，延迟才像实时。
 _SYNC_POLL_MS = 120
 _SYNC_MIN_INTERVAL = 0.25
+# 带图片的播报至少停留这么久，避免刚出现就被后续的思考或工具消息顶掉。
+_SYNC_IMAGE_INTERVAL = 2.5
 _SYNC_REPLACE_INTERVAL = 0.12
 _SYNC_QUEUE_LIMIT = 10
 _SYNC_BUBBLE_IDLE_MS = 3000
@@ -737,6 +740,8 @@ class PetWindow(QWidget):
         self._ag_sync_session_id: Optional[str] = None
         self._ag_sync_events: list[SyncEvent] = []
         self._ag_sync_labels: list[QLabel] = []
+        # 与 _ag_sync_labels 逐项对应；居中的过程提示没有图片区。
+        self._ag_sync_strips: list[Optional[ChatImageStrip]] = []
         self._ag_viewing_sync = False
         self._ag_regular_draft = ""
         self._ag_pending_handoff = False
@@ -744,6 +749,7 @@ class PetWindow(QWidget):
         self._ag_baseline: dict[str, int] = {}
         self._ag_playback: deque[SyncEvent] = deque()
         self._ag_last_shown = 0.0
+        self._ag_shown_interval = _SYNC_MIN_INTERVAL
         self._ag_last_replace = 0.0
         self._ag_pending_replace: Optional[SyncEvent] = None
         self._ag_current_source_id = ""
@@ -1257,6 +1263,8 @@ class PetWindow(QWidget):
         self._bubble_text_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._bubble_text_lbl.setStyleSheet(_DEFAULT_BUBBLE_TEXT_QSS)
         self._bubble_content_layout.addWidget(self._bubble_text_lbl)
+        self._bubble_images = ChatImageStrip(self._bubble_content)
+        self._bubble_content_layout.addWidget(self._bubble_images)
 
         self._chat_messages_panel = QWidget(self._bubble_content)
         self._chat_messages_panel.setStyleSheet("background: transparent;")
@@ -2074,25 +2082,27 @@ class PetWindow(QWidget):
             min(620, max(min_h, area.height() - 40)),
         )
 
+    @staticmethod
+    def _height_at_width(widget: QWidget, width: int) -> int:
+        return widget.heightForWidth(width) if widget.hasHeightForWidth() else widget.sizeHint().height()
+
     def _auto_fit_bubble_height(self, target_w: int, min_h: int, max_h: int) -> int:
         margins = self._bubble_layout.contentsMargins()
         spacing = max(0, self._bubble_layout.spacing())
         label_w = max(140, target_w - margins.left() - margins.right() - 8)
         if self._is_chat_open and not self._chat_messages_panel.isHidden():
-            panel_h = (
-                self._chat_messages_panel.heightForWidth(label_w)
-                if self._chat_messages_panel.hasHeightForWidth()
-                else self._chat_messages_panel.sizeHint().height()
-            )
+            panel_h = self._height_at_width(self._chat_messages_panel, label_w)
             scroll_h = min(max(130, panel_h + 14), 320)
         else:
-            text_h = (
-                self._bubble_text_lbl.heightForWidth(label_w)
-                if self._bubble_text_lbl.hasHeightForWidth()
-                else self._bubble_text_lbl.sizeHint().height()
-            )
+            content_h, max_scroll = 0, 260
+            if not self._bubble_text_lbl.isHidden():
+                content_h = self._height_at_width(self._bubble_text_lbl, label_w)
+            if self._bubble_images.paths:
+                content_h += self._height_at_width(self._bubble_images, label_w)
+                content_h += self._bubble_content_layout.spacing()
+                max_scroll = 340
             min_scroll = 56 if self._is_chat_open else 26
-            scroll_h = min(max(min_scroll, text_h + 12), 260)
+            scroll_h = min(max(min_scroll, content_h + 12), max_scroll)
         header_h = max(18, self._bubble_header_widget.sizeHint().height())
         chrome_h = margins.top() + margins.bottom() + header_h + spacing
         if not self._chat_toolbar.isHidden():
@@ -2132,6 +2142,8 @@ class PetWindow(QWidget):
         fm = QFontMetrics(self._bubble_text_lbl.font())
         text = self._bubble_text_lbl.text() or ""
         longest_line = max((fm.horizontalAdvance(ln) for ln in text.splitlines()), default=0)
+        if self._bubble_images.paths:
+            longest_line = max(longest_line, self._bubble_images.sizeHint().width())
         target_w = max(300, min(400, longest_line + 52))
         target_w = max(min_w, min(max_w, target_w))
         target_h = self._auto_fit_bubble_height(target_w, min_h, max_h)
@@ -2396,7 +2408,9 @@ class PetWindow(QWidget):
     def _relayout_stage_top(self, *, reveal_bubble: bool = False) -> None:
         was_visible = self._speech_bubble.isVisible()
         if reveal_bubble and not self._is_chat_open:
-            reveal_bubble = CharacterLore.has_speech_text(self._bubble_text_lbl.text())
+            reveal_bubble = bool(self._bubble_images.paths) or CharacterLore.has_speech_text(
+                self._bubble_text_lbl.text()
+            )
         if (reveal_bubble or was_visible) and not self._speech_bubble.is_resizing():
             min_sz = self._bubble_min_size()
             max_sz = self._bubble_max_size(
@@ -5219,6 +5233,7 @@ class PetWindow(QWidget):
         self._transient_bubble_size = None
         self._sync_bubble_active = False
         self._disable_chat_scroll_auto()
+        self._bubble_images.set_images(())
         self._speech_bubble.setVisible(False)
         self._speech_bubble.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._sync_bubble_reply()
@@ -6062,6 +6077,7 @@ class PetWindow(QWidget):
             row.deleteLater()
         self._chat_message_rows.clear()
         self._ag_sync_labels.clear()
+        self._ag_sync_strips.clear()
 
     def _select_chat_session(self, item, previous=None) -> None:
         if item is None or self._waiting_chat_workers:
@@ -6177,14 +6193,30 @@ class PetWindow(QWidget):
         self._relayout_stage_top()
 
     def _append_sync_chat_event(self, event: SyncEvent) -> None:
-        if event.kind == "message" and event.role == "user":
+        if event.kind in CHAT_KINDS and event.role == "user":
             role, sender = "user", "你"
-        elif event.kind == "message" and event.role == "assistant":
+        elif event.kind in CHAT_KINDS and event.role == "assistant":
             role, sender = "assistant", "Antigravity"
         else:
             role, sender = "system", ""
         _, _, label = self._append_chat_turn(role=role, sender=sender, text=self._sync_event_text(event))
+        strip = None
+        if role != "system":
+            card = label.parentWidget()
+            strip = ChatImageStrip(card)
+            card.layout().addWidget(strip)
         self._ag_sync_labels.append(label)
+        self._ag_sync_strips.append(strip)
+        self._fill_last_sync_card(event)
+
+    def _fill_last_sync_card(self, event: SyncEvent) -> None:
+        """写入末张卡片的正文与图片，新增和续写共用。"""
+        label, strip = self._ag_sync_labels[-1], self._ag_sync_strips[-1]
+        label.setText(self._sync_event_text(event))
+        if strip is not None:
+            # 只有图片时不留空白的文字行。
+            label.setVisible(bool(event.text))
+            strip.set_images(event.images)
 
     def _return_to_regular_chat(self) -> None:
         if not self._ag_viewing_sync:
@@ -6421,9 +6453,9 @@ class PetWindow(QWidget):
             self._ag_db_path = str(conversation.db_path)
             self._ag_source_app = conversation.source_app
             self._ag_title = conversation.title
-            last = next((m for m in reversed(conversation.messages) if m.kind == "message"), None)
+            last = next((m for m in reversed(conversation.messages) if m.kind in CHAT_KINDS), None)
             self._ag_last_event = last and SyncEvent(
-                last.role, last.text, last.kind, source_id=conversation.sync_key
+                last.role, last.text, last.kind, source_id=conversation.sync_key, images=last.images
             )
             self._swap_bubble_draft(previous)
         self._ag_manual = False
@@ -6604,7 +6636,8 @@ class PetWindow(QWidget):
                 # 只切换窗口时不会有新事件，先放入近期消息，聊天面板才不会是空白。
                 recent = [
                     event for event in status_data.get("recent") or ()
-                    if CharacterLore.has_speech_text(event.text, allow_symbols=event.role == "user")
+                    if event.images
+                    or CharacterLore.has_speech_text(event.text, allow_symbols=event.role == "user")
                 ]
                 self._ag_sync_events.extend(recent)
                 self._ag_last_event = recent[-1] if recent else None
@@ -6612,13 +6645,15 @@ class PetWindow(QWidget):
                 if self._ag_adopting and self._bubble_sending and self._sync_bubble_active and recent:
                     # 气泡里刚新建的对话：首条消息和已有回复都在基线内，不会再作为新消息播报。
                     self._bubble_source = self._ag_target_key()
-                    self._show_non_chat_bubble(self._sync_event_text(recent[-1]), from_sync=True)
+                    self._show_non_chat_bubble(
+                        self._sync_event_text(recent[-1]), from_sync=True, images=recent[-1].images
+                    )
                 # 同一批里尚未消费的增量可能已包含在近期消息中，不重复添加卡片。
-                shown = {(event.role, event.text) for event in recent}
+                shown = {(event.role, event.text, event.images) for event in recent}
                 batches = [
                     {**batch, "items": [
                         event for event in batch.get("items") or ()
-                        if (event.role, event.text) not in shown
+                        if (event.role, event.text, event.images) not in shown
                     ]}
                     for batch in batches
                 ]
@@ -6664,7 +6699,7 @@ class PetWindow(QWidget):
         if not items:
             return
         for event in items:
-            if event.kind == "message" and event.source_id in ("", self._ag_target_key()):
+            if event.kind in CHAT_KINDS and event.source_id in ("", self._ag_target_key()):
                 self._ag_last_event = event
         # 聊天卡片按采集顺序立即更新，不受桌面气泡的节流与积压上限影响。
         if self._is_chat_open and not self._ag_playback and self._ag_pending_replace is None:
@@ -6718,10 +6753,13 @@ class PetWindow(QWidget):
         if (
             head.role != "user"
             and self._ag_last_shown
-            and now - self._ag_last_shown < _SYNC_MIN_INTERVAL
+            and now - self._ag_last_shown < self._ag_shown_interval
         ):
             return
         self._ag_last_shown = now
+        self._ag_shown_interval = (
+            _SYNC_IMAGE_INTERVAL if head.images and head.role != "user" else _SYNC_MIN_INTERVAL
+        )
         self._present_sync_event(self._ag_playback.popleft())
 
     def _can_apply_sync_pose(self) -> bool:
@@ -6848,7 +6886,7 @@ class PetWindow(QWidget):
         )
         is_user_turn = not is_stopped and event.role == "user" and event.kind == "message"
         is_working_stage = not is_stopped and (
-            event.kind in ("thinking", "tool", "error") or event.in_progress
+            event.kind in ("thinking", "tool", "error", "image") or event.in_progress
         )
 
         still_working = False
@@ -6952,9 +6990,9 @@ class PetWindow(QWidget):
             or (event.source_id and event.source_id != sync_source_key(
                 self._ag_current_source_id, self._ag_source_app
             ))
-            or not CharacterLore.has_speech_text(
+            or not (event.images or CharacterLore.has_speech_text(
                 event.text, allow_symbols=event.role == "user" and event.kind == "message"
-            )
+            ))
         ):
             return
         replace_last = event.replace and bool(self._ag_sync_events) and self._same_sync_turn(
@@ -6967,13 +7005,13 @@ class PetWindow(QWidget):
         if self._is_chat_open and self._ag_viewing_sync:
             if replace_last and self._ag_sync_labels:
                 # 原位续写，保留卡片和用户的滚动位置。
-                self._ag_sync_labels[-1].setText(self._sync_event_text(event))
+                self._fill_last_sync_card(event)
             else:
                 self._append_sync_chat_event(event)
 
     def _present_sync_event(self, event: SyncEvent) -> None:
         # 桌面气泡在添加“你：”前过滤纯符号。空的结束事件仍须释放工作态和上一条播报。
-        if not CharacterLore.has_speech_text(event.text):
+        if not event.images and not CharacterLore.has_speech_text(event.text):
             if event.stopped or (
                 event.role == "assistant" and event.kind == "message" and not event.in_progress
             ):
@@ -6999,7 +7037,7 @@ class PetWindow(QWidget):
         # 仅在思考、工具执行或流式生成未完成时保持常亮；新一轮用户消息、完成回复、取消及错误提示按空闲倒计时自动关闭。
         self._sync_waiting_for_reply = (
             not event.stopped
-            and (event.kind in ("thinking", "tool") or event.in_progress)
+            and (event.kind in ("thinking", "tool", "image") or event.in_progress)
         )
         if not self._sync_thinking_pinned or event.kind == "thinking":
             preserve_scroll = bool(
@@ -7009,7 +7047,7 @@ class PetWindow(QWidget):
             self._is_forced_bubble_active = False
             self._bubble_source = event.source_id
             self._show_non_chat_bubble(
-                message, from_sync=True, preserve_scroll=preserve_scroll
+                message, from_sync=True, preserve_scroll=preserve_scroll, images=event.images
             )
         self._restart_sync_bubble_timeout()
 
@@ -7069,8 +7107,9 @@ class PetWindow(QWidget):
         *,
         from_sync: bool = False,
         preserve_scroll: bool = False,
+        images: Sequence[str] = (),
     ) -> None:
-        if not CharacterLore.has_speech_text(message):
+        if not images and not CharacterLore.has_speech_text(message):
             return
         self._idle_speech_bubble_active = False
         already_showing_sync = (
@@ -7083,13 +7122,17 @@ class PetWindow(QWidget):
             self._chat_messages_panel.setVisible(False)
         if not already_showing_sync or self._bubble_text_lbl.isHidden():
             self._set_bubble_text_style(_DEFAULT_BUBBLE_TEXT_QSS)
-            if self._bubble_text_lbl.isHidden():
-                self._bubble_text_lbl.setVisible(True)
-        text_changed = self._bubble_text_lbl.text() != message
-        if text_changed:
+        # 只有图片时不留空白的文字行。
+        if self._bubble_text_lbl.isHidden() == bool(message):
+            self._bubble_text_lbl.setVisible(bool(message))
+        content_changed = (
+            self._bubble_text_lbl.text() != message or self._bubble_images.paths != tuple(images)
+        )
+        if content_changed:
             bar = self._bubble_scroll.verticalScrollBar()
             saved_scroll = bar.value() if (already_showing_sync and preserve_scroll) else None
             self._bubble_text_lbl.setText(message)
+            self._bubble_images.set_images(images)
             if already_showing_sync:
                 # 同步消息在非聊天模式下沿用普通气泡自适应尺寸；续写保留滚动位置，新消息回到顶部。
                 self._relayout_stage_top()
@@ -7150,6 +7193,8 @@ class PetWindow(QWidget):
         self._mark_pet_user_activity()
         self._idle_speech_bubble_active = False
         self._is_chat_open = True
+        # 聊天模式的图片都在消息卡片里，气泡自己的图片区只服务于普通气泡。
+        self._bubble_images.set_images(())
         self._sync_thinking_pinned = False
         self._sync_thinking_visible = False
         self._sync_bubble_active = False
@@ -7416,16 +7461,18 @@ class PetWindow(QWidget):
                 else "请先在菜单里开启「实时同步 Antigravity 对话」喵～", 4.0, force=True,
             )
             return
+        images: tuple[str, ...] = ()
         if self._ag_new_target:
             message = "发送首条消息，就会在 Antigravity 桌面端新建对话✦"
         elif self._ag_last_event is not None:
             message = self._sync_event_text(self._ag_last_event)
+            images = self._ag_last_event.images
         else:
             message = f"已连接「{self._ag_display_title()}」✦"
         self._sync_thinking_pinned = self._sync_thinking_visible = False
         self._is_forced_bubble_active = False
         self._bubble_source = self._ag_target_key()
-        self._show_non_chat_bubble(message, from_sync=True)
+        self._show_non_chat_bubble(message, from_sync=True, images=images)
         if self._bubble_reply_shown:
             self._speech_bubble.raise_()
             self._speech_bubble.activateWindow()

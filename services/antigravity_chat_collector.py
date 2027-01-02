@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import time
 from typing import Optional
 
 from services.antigravity_chat_sync_service import (
+    CHAT_KINDS,
     AntigravityChatSyncService,
     ConversationCache,
     SyncedConversation,
@@ -31,6 +33,8 @@ from services.chat_sync_state import ChatSyncState
 _EXIT_CODE = re.compile(r"(?:exited with code|退出码)\s*(-?\d+)", re.IGNORECASE)
 # 切换目标时一并交给界面的近期消息条数，让聊天面板立即有上下文可看。
 _RECENT_MESSAGES = 12
+# 判断两次读取之间同一条消息是否变化的依据：角色、类型、正文与图片。
+_MessageKey = tuple[str, str, str, tuple[str, ...]]
 _FAILURE_WORDS = ("error", "failed", "denied", "timeout", "timed out", "失败", "拒绝", "超时", "不存在")
 
 
@@ -46,6 +50,7 @@ class SyncEvent:
     source_id: str = ""    # 所属会话标识，用于多对话并发工作状态追踪
     in_progress: bool = False  # True = 该步骤仍在生成/执行中（如流式回复尚未落盘 DONE）
     stopped: bool = False      # True = 该会话已被取消/异常终止，应回归常态而非保持工作态
+    images: tuple[str, ...] = ()  # 随消息显示的本机图片路径
 
 
 @dataclass
@@ -56,7 +61,7 @@ class _PeerSession:
     source_id: str
     stamp: tuple[int, int, int, int]
     cache: Optional[ConversationCache]
-    snapshot: list[tuple[str, str, str]]
+    snapshot: list[_MessageKey]
 
 
 def _is_conversation_working(conversation: SyncedConversation) -> bool:
@@ -107,13 +112,11 @@ def failure_reason(text: str) -> str:
     return _keyword_reason(lower, text) or "工具执行异常"
 
 
-def _signature(messages: list[SyncedMessage]) -> list[tuple[str, str, str]]:
-    return [(message.role, message.kind, message.text) for message in messages]
+def _signature(messages: list[SyncedMessage]) -> list[_MessageKey]:
+    return [(message.role, message.kind, message.text, message.images) for message in messages]
 
 
-def _common_prefix(
-    previous: list[tuple[str, str, str]], current: list[tuple[str, str, str]]
-) -> int:
+def _common_prefix(previous: list[_MessageKey], current: list[_MessageKey]) -> int:
     """两段快照从头开始相同的条数。"""
     limit = min(len(previous), len(current))
     index = 0
@@ -157,7 +160,7 @@ class AntigravityChatCollector:
         # 主库与 -wal 的 (mtime, size) 四元组；WAL 模式下新内容可能还没落进主库。
         self._stamp: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._cache: Optional[ConversationCache] = None
-        self._snapshot: list[tuple[str, str, str]] = []
+        self._snapshot: list[_MessageKey] = []
         # 与增量快照同一次读取的会话内容，重新交付目标时使用，避免与后续增量重复。
         self._conversation: Optional[SyncedConversation] = None
         # 仅追踪建基线后产生新写入的并发会话，避免把历史残留会话误判为工作中。
@@ -165,7 +168,7 @@ class AntigravityChatCollector:
         self._known_progress: dict[str, tuple[int, int]] = {}
         # 记录各已知会话在建基线/上次绑定时的内容进度，防止外部触碰旧库 mtime 导致 _follow_newest 反复误切。
         self._baseline_progress: dict[str, tuple[int, int]] = {}
-        self._baseline_tail: dict[str, tuple[str, str, str]] = {}
+        self._baseline_tail: dict[str, _MessageKey] = {}
         self._peers: dict[str, _PeerSession] = {}
         self._working_sessions: set[str] = set()
         # 记录各会话最近一次确认存在运行步骤或写入变动的时间，用于无工作流程时自动退出。
@@ -681,7 +684,7 @@ class AntigravityChatCollector:
 
     def _recent_events(self, conversation: SyncedConversation) -> list[SyncEvent]:
         """近期的提问与回复。仅供聊天面板补上下文，不进入气泡播报。"""
-        messages = [message for message in conversation.messages if message.kind == "message"]
+        messages = [message for message in conversation.messages if message.kind in CHAT_KINDS]
         return [
             self._event(message, source_id=conversation.sync_key)
             for message in messages[-_RECENT_MESSAGES:]
@@ -882,18 +885,30 @@ class AntigravityChatCollector:
                 )
             return
 
-        # 结构对不上（会话被重写或切换）：重建基线，只补最后一条，不重放历史。
+        # 结构对不上时重建基线。原有消息都还在，说明只是中间插入了较晚完成的图片，补上新增的即可；
+        # 否则是会话被重写或切换，只补最后一条，不重放历史。
         self._snapshot = current
-        newest = messages[-1]
-        if self._allow(newest, source_id):
+        remaining = Counter(previous)
+        fresh = []
+        for message, key in zip(messages, current):
+            if remaining[key]:
+                remaining[key] -= 1
+            else:
+                fresh.append(message)
+        if remaining.total():
+            fresh = messages[-1:]
+        fresh = [message for message in fresh if self._allow(message, source_id)]
+        if fresh:
+            last_idx = len(fresh) - 1
             self._emit(
                 [
                     self._event(
-                        newest,
+                        message,
                         source_id=source_id,
-                        in_progress=working,
-                        stopped=stopped,
+                        in_progress=working and idx == last_idx,
+                        stopped=stopped and idx == last_idx,
                     )
+                    for idx, message in enumerate(fresh)
                 ],
                 replace=False,
             )
@@ -904,7 +919,7 @@ class AntigravityChatCollector:
     def _allow(self, message: SyncedMessage, source_id: str) -> bool:
         """同一句提示在冷却期内不重复弹；文本一变就是新内容，自然放行。"""
         # 正文由步骤快照去重。不同轮次可以有完全相同的提问和回答。
-        if message.kind == "message":
+        if message.kind in CHAT_KINDS:
             return True
         key = (source_id, message.kind, message.text)
         now = self._clock()
@@ -939,4 +954,5 @@ class AntigravityChatCollector:
             source_id=source_id,
             in_progress=in_progress,
             stopped=stopped,
+            images=message.images,
         )
