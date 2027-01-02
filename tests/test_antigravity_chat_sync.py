@@ -1116,6 +1116,128 @@ class TestSyncBubbleChatIsolation(unittest.TestCase):
                     pet._ag_send_worker.wait(2000)
                 pet.close()
 
+    def test_plain_bubble_talks_to_current_conversation(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from PySide6.QtWidgets import QApplication
+
+        from models.pet_settings import PetSettings
+        from services.antigravity_chat_collector import SyncEvent
+        from services.antigravity_chat_sender import AntigravityChatSender, AntigravitySendResult
+        from services.gemini_chat_service import GeminiChatService
+        from services.sound_service import SoundService
+        from services.sprite_manager import SpriteManager
+        from services.system_monitor_service import SystemMonitorService
+        from views.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            root = Path(tmp)
+            chat = Mock(spec=GeminiChatService)
+            chat.get_api_error.return_value = ""
+            chat.resolve_chat_provider.return_value = ""
+            sender = Mock(spec=AntigravityChatSender)
+            sender.send_message.side_effect = [
+                AntigravitySendResult(False, "a", "示例失败"), AntigravitySendResult(True, "a"),
+            ]
+            sender.create_conversation.return_value = AntigravitySendResult(True, "created")
+            pet = PetWindow(
+                PetSettings(auto_walk=False, chat_sync_enabled=False, sound_enabled=False),
+                Mock(settings_path=root / "settings.json"),
+                SpriteManager(), SoundService(), SystemMonitorService(), chat,
+            )
+            reply = pet._bubble_reply_input
+
+            def switch(name: str, app_name: str = "antigravity", **extra) -> None:
+                pet._ag_sync_state.write("status", {
+                    "source_id": name, "source_app": app_name, "title": name,
+                    "db_path": str(root / f"{name}.db"), **extra,
+                })
+                pet._consume_antigravity_changes()
+
+            def send(text: str) -> None:
+                reply.setText(text)
+                pet._submit_bubble_reply()
+                self.assertFalse(pet._bubble_reply_panel.isEnabled())
+                self.assertTrue(pet._ag_send_worker.wait(2000))
+                app.processEvents()
+
+            try:
+                pet.show()
+                pet._frame_timer.stop()
+                pet._ag_sync_timer.stop()
+                pet._ag_sender = sender
+                pet._ag_mirror_active = True
+                pet._chat_input.setText("普通聊天草稿")
+                switch("a")
+
+                # 后台会话的播报不提供输入框，避免误发给当前对话；普通台词气泡也不显示。
+                pet._show_sync_event(SyncEvent("assistant", "后台回复", "message", source_id="b"))
+                self.assertFalse(pet._bubble_reply_panel.isVisible())
+                pet._show_sync_event(SyncEvent("assistant", "当前回复", "message", source_id="a"))
+                self.assertTrue(pet._bubble_reply_panel.isVisible())
+                pet._close_bubble_click()
+                pet.show_bubble("普通台词", 3.0, force=True)
+                self.assertFalse(pet._bubble_reply_panel.isVisible())
+
+                # 输入期间不自动隐藏，也不被其他会话的内容替换。
+                pet.open_ag_bubble()
+                self.assertFalse(pet._is_chat_open)
+                reply.setText("继续")
+                shown = pet._bubble_text_lbl.text()
+                pet._show_sync_event(SyncEvent("assistant", "后台回复", "message", source_id="b"))
+                pet._on_bubble_timeout()
+                self.assertTrue(pet._speech_bubble.isVisible())
+                self.assertEqual(pet._bubble_text_lbl.text(), shown)
+
+                send("继续")
+                self.assertEqual(reply.text(), "继续")
+                self.assertEqual(pet._ag_notice.text(), "示例失败")
+                self.assertTrue(pet._ag_notice.isVisible())
+                send("继续")
+                self.assertEqual(reply.text(), "")
+                self.assertFalse(pet._ag_notice.isVisible())
+                self.assertEqual(pet._ag_poll_requests.get_nowait(), ("refresh", None))
+                sender.send_message.assert_called_with("a", "继续")
+
+                # 草稿跟着原对话，不会带到切换后的对话；CLI 对话只读。
+                reply.setText("给 a 的草稿")
+                switch("b")
+                self.assertEqual(reply.text(), "")
+                switch("a")
+                self.assertEqual(reply.text(), "给 a 的草稿")
+                switch("term", "antigravity-cli")
+                pet.open_ag_bubble()
+                self.assertFalse(pet._bubble_reply_panel.isVisible())
+
+                # 客户端停在空对话页时，首条消息新建对话，并立即显示已写入的内容。
+                pet._ag_sync_state.write("status", {"new": True, "manual": False, "switched": False})
+                pet._consume_antigravity_changes()
+                pet.open_ag_bubble()
+                send("首条消息")
+                sender.create_conversation.assert_called_once_with("首条消息")
+                self.assertEqual(pet._ag_poll_requests.get_nowait(), ("created", "created"))
+                pet._on_bubble_timeout()
+                self.assertTrue(pet._speech_bubble.isVisible())
+                switch("created", switched=True, recent=[
+                    SyncEvent("user", "首条消息", "message", source_id="created"),
+                ])
+                pet._on_ag_target_ready(pet._ag_collector, True)
+                self.assertEqual(pet._bubble_text_lbl.text(), "你：首条消息")
+                self.assertTrue(pet._bubble_reply_panel.isEnabled())
+                self.assertFalse(pet._bubble_sending)
+
+                # 全程不进入聊天模式，普通聊天的输入与接口不受影响。
+                self.assertFalse(pet._is_chat_open)
+                self.assertEqual(pet._chat_input.text(), "普通聊天草稿")
+                chat.ask.assert_not_called()
+                pet.open_chat_dialog()
+                self.assertFalse(pet._bubble_reply_panel.isVisible())
+            finally:
+                if pet._ag_send_worker is not None:
+                    pet._ag_send_worker.wait(2000)
+                pet.close()
+
     def test_sidecar_input_routing_draft_and_cli_isolation(self) -> None:
         from unittest.mock import Mock, patch
 

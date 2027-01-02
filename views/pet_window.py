@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty, Queue
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import (
     QEvent,
@@ -296,10 +296,11 @@ class _AgSendWorker(QThread):
 
     def __init__(
         self, sender: AntigravityChatSender, source_id: str, db_path: str, content: str,
-        *, create: bool = False, parent: QObject,
+        *, create: bool = False, from_bubble: bool = False, parent: QObject,
     ) -> None:
         super().__init__(parent)
         self._sender = sender
+        self.from_bubble = from_bubble  # 失败时把内容还给发起它的输入框
         self.create = create  # True = 以该消息在宿主机新建对话，此时尚无目标标识与路径
         self.source_id = source_id
         self.db_path = db_path
@@ -759,6 +760,13 @@ class PetWindow(QWidget):
         self._ag_send_worker: Optional[_AgSendWorker] = None
         self._ag_drafts: dict[str, tuple[str, str]] = {}
         self._ag_error = ""
+        # 普通气泡里的实时对话：输入框与聊天模式互相独立，草稿同样按目标对话分别保留。
+        self._ag_last_event: Optional[SyncEvent] = None
+        self._bubble_source = ""
+        self._bubble_reply_shown = False
+        self._bubble_reply_error = ""
+        self._bubble_sending = False
+        self._bubble_drafts: dict[str, str] = {}
         self._sync_thinking_visible = False
         self._sync_thinking_pinned = False
         self._sync_bubble_active = False
@@ -1265,55 +1273,15 @@ class PetWindow(QWidget):
         self._bubble_layout.addWidget(self._chat_splitter, 1)
 
         # Inline Chat Input Panel
-        self._chat_input_panel = QWidget(self._speech_bubble)
-        self._chat_input_panel.setStyleSheet("background: transparent;")
-        self._chat_input_panel.setCursor(Qt.CursorShape.ArrowCursor)
-        chat_row = QHBoxLayout(self._chat_input_panel)
-        chat_row.setContentsMargins(0, 2, 0, 0)
-        chat_row.setSpacing(6)
-
-        self._chat_input = QLineEdit(self._chat_input_panel)
-        self._chat_input.setMinimumWidth(140)
+        self._chat_input_panel, self._chat_input = self._build_input_row(self._submit_chat)
         self._chat_input.setPlaceholderText("输入聊天内容或指令…")
-        self._chat_input.setStyleSheet(
-            """
-            QLineEdit {
-                background-color: #100C20;
-                color: #FFFFFF;
-                border: 1px solid #544399;
-                border-radius: 6px;
-                padding: 5px 7px;
-                font-size: 12px;
-            }
-            QLineEdit:focus {
-                border-color: #7C5CFF;
-            }
-            """
-        )
-        self._chat_input.returnPressed.connect(self._submit_chat)
-        chat_row.addWidget(self._chat_input, 1)
-
-        send_btn = QPushButton("发送", self._chat_input_panel)
-        send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        send_btn.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #6D4AFF;
-                color: #FFFFFF;
-                border: 1px solid #7C5CFF;
-                border-radius: 10px;
-                padding: 4px 10px;
-                font-size: 11px;
-            }
-            QPushButton:hover { background-color: #7C5CFF; }
-            QPushButton:pressed { background-color: #5437D6; }
-            """
-        )
-        send_btn.clicked.connect(self._submit_chat)
-        chat_row.addWidget(send_btn)
-
-        self._chat_input_panel.setVisible(False)
         self._bubble_layout.addWidget(self._chat_input_panel)
+
+        # 普通气泡的实时对话输入行，仅在播报当前可发送的对话时出现。
+        self._bubble_reply_panel, self._bubble_reply_input = self._build_input_row(
+            self._submit_bubble_reply
+        )
+        self._bubble_layout.addWidget(self._bubble_reply_panel)
 
         self._ag_notice = QLabel(self._speech_bubble)
         self._ag_notice.setTextFormat(Qt.TextFormat.PlainText)
@@ -1353,6 +1321,55 @@ class PetWindow(QWidget):
 
         self._speech_bubble.setVisible(False)
         self._warm_bubble_ui_fonts()
+
+    def _build_input_row(self, submit: Callable[[], None]) -> tuple[QWidget, QLineEdit]:
+        panel = QWidget(self._speech_bubble)
+        panel.setStyleSheet("background: transparent;")
+        panel.setCursor(Qt.CursorShape.ArrowCursor)
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(0, 2, 0, 0)
+        row.setSpacing(6)
+
+        edit = QLineEdit(panel)
+        edit.setMinimumWidth(140)
+        edit.setStyleSheet(
+            """
+            QLineEdit {
+                background-color: #100C20;
+                color: #FFFFFF;
+                border: 1px solid #544399;
+                border-radius: 6px;
+                padding: 5px 7px;
+                font-size: 12px;
+            }
+            QLineEdit:focus {
+                border-color: #7C5CFF;
+            }
+            """
+        )
+        edit.returnPressed.connect(submit)
+        row.addWidget(edit, 1)
+
+        send_btn = QPushButton("发送", panel)
+        send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        send_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #6D4AFF;
+                color: #FFFFFF;
+                border: 1px solid #7C5CFF;
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 11px;
+            }
+            QPushButton:hover { background-color: #7C5CFF; }
+            QPushButton:pressed { background-color: #5437D6; }
+            """
+        )
+        send_btn.clicked.connect(submit)
+        row.addWidget(send_btn)
+        panel.setVisible(False)
+        return panel, edit
 
     def _warm_bubble_ui_fonts(self) -> None:
         """启动展示前预热气泡样式与 ✦/♥ 符号回退字体，消除首次显示或开启气泡时 ~270ms 主线程阻塞。"""
@@ -1438,7 +1455,12 @@ class PetWindow(QWidget):
             "💬 实时同步 Antigravity 对话",
             checkable=True,
             slot=self._on_menu_sync_chat,
-            tip="把 Antigravity 的新消息实时播报到气泡",
+            tip="把 Antigravity 的新消息实时播报到气泡，并可直接回复",
+        )
+        self._act_ag_bubble = self._new_menu_action(
+            "🗨️ 气泡对话 Antigravity",
+            slot=self.open_ag_bubble,
+            tip="不进入聊天模式，直接在气泡里继续或新建实时对话",
         )
         self._act_runtime_log = self._new_menu_action(
             "📝 记录运行日志",
@@ -1496,6 +1518,7 @@ class PetWindow(QWidget):
             self._act_show_bubble,
             self._act_bubble_editor,
             self._act_sync_chat,
+            self._act_ag_bubble,
             MENU_SEPARATOR,
             ("🎀 形象切换", list(self._style_actions.values())),
             ("🎊 节日换装", list(self._costume_actions.values())),
@@ -1779,7 +1802,11 @@ class PetWindow(QWidget):
             and (watched is self._speech_bubble or self._speech_bubble.isAncestorOf(watched))
         ):
             self._mark_pet_user_activity()
-            if etype == QEvent.Type.MouseButtonPress and self._sync_thinking_visible:
+            if (
+                etype == QEvent.Type.MouseButtonPress and self._sync_thinking_visible
+                and watched is not self._bubble_reply_panel
+                and not self._bubble_reply_panel.isAncestorOf(watched)
+            ):
                 # 点击阅读后继续接收思维续写，保留正在阅读的内容直至倒计时结束。
                 self._sync_thinking_pinned = True
             self._restart_sync_bubble_timeout()
@@ -1802,6 +1829,20 @@ class PetWindow(QWidget):
             if getattr(event, "key", lambda: None)() == Qt.Key.Key_Escape:
                 self._close_bubble_click()
                 return True
+        elif watched is self._bubble_reply_input:
+            if (
+                etype == QEvent.Type.KeyPress
+                and getattr(event, "key", lambda: None)() == Qt.Key.Key_Escape
+            ):
+                self._close_bubble_click()
+                return True
+            if etype == QEvent.Type.FocusIn:
+                # 输入时气泡跟着桌宠移动会很难操作，先停下脚步。
+                self._stop_walking(immediate=True)
+                self._warm_ag_sidecar()
+            if etype in (QEvent.Type.FocusIn, QEvent.Type.FocusOut) and self._sync_bubble_active:
+                # 此刻控件的焦点状态尚未更新，等事件处理完再决定是否开始倒计时。
+                QTimer.singleShot(0, self._refresh_bubble_reply)
         return super().eventFilter(watched, event)
 
     def enterEvent(self, event) -> None:
@@ -2023,7 +2064,7 @@ class PetWindow(QWidget):
     def _bubble_min_size(self) -> tuple[int, int]:
         if self._is_chat_open:
             return (560, 360) if self._history_expanded else (320, 280)
-        return (220, 86)
+        return (240, 124) if self._bubble_reply_shown else (220, 86)
 
     def _bubble_max_size(self, center_x: float, center_y: float) -> tuple[int, int]:
         area = self._get_work_area(center_x, center_y)
@@ -2056,8 +2097,9 @@ class PetWindow(QWidget):
         chrome_h = margins.top() + margins.bottom() + header_h + spacing
         if not self._chat_toolbar.isHidden():
             chrome_h += max(24, self._chat_toolbar.sizeHint().height()) + spacing
-        if not self._chat_input_panel.isHidden():
-            chrome_h += max(30, self._chat_input_panel.sizeHint().height()) + spacing
+        for panel in (self._chat_input_panel, self._bubble_reply_panel):
+            if not panel.isHidden():
+                chrome_h += max(30, panel.sizeHint().height()) + spacing
         for panel in (self._chat_session_bar, self._chat_path_panel, self._ag_notice):
             if not panel.isHidden():
                 chrome_h += panel.sizeHint().height() + spacing
@@ -3868,6 +3910,7 @@ class PetWindow(QWidget):
             or self._sync_busy_active
             or self._is_sulk
             or self._is_chat_open
+            or self._is_bubble_replying()
             or (self._idle_speech_bubble_active and self._speech_bubble.isVisible())
         ):
             return
@@ -5178,6 +5221,7 @@ class PetWindow(QWidget):
         self._disable_chat_scroll_auto()
         self._speech_bubble.setVisible(False)
         self._speech_bubble.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._sync_bubble_reply()
 
     def _resolve_active_chat_channel_and_models(self) -> tuple[str, list[str], str]:
         """返回当前 API 渠道连接状态、官方模型缓存及已选模型。"""
@@ -5253,6 +5297,7 @@ class PetWindow(QWidget):
         placeholder = "历史对话（只读）" if self._chat_readonly else "输入聊天内容或指令…"
         self._chat_model_btn.setEnabled(not self._ag_viewing_sync)
         self._ag_notice.setVisible(in_chat and self._ag_viewing_sync and bool(self._ag_error))
+        self._sync_bubble_reply()
         if self._ag_viewing_sync:
             self._chat_readonly = not self._ag_can_send()
             self._ag_notice.setText(self._ag_error)
@@ -5511,7 +5556,9 @@ class PetWindow(QWidget):
         self._ag_switching = False
         adopting, self._ag_adopting = self._ag_adopting, False
         self._consume_antigravity_changes()
-        if self._ag_viewing_sync:
+        if adopting and not success and self._bubble_sending and not self._is_chat_open:
+            self._bubble_reply_error = "新对话已创建，但暂未读取到内容，请在 Antigravity 中打开它。"
+        elif self._ag_viewing_sync:
             if not success:
                 if adopting:
                     self._ag_error = "新对话已创建，但暂未读取到内容，请在 Antigravity 中打开它。"
@@ -5523,6 +5570,8 @@ class PetWindow(QWidget):
             if self._is_chat_open:
                 self._relayout_stage_top()
                 self._chat_input.setFocus()
+        refocus, self._bubble_sending = self._bubble_sending, False
+        self._refresh_bubble_reply(refocus=refocus)
 
     def _ag_display_title(self) -> str:
         return "新对话" if self._ag_new_target else self._ag_title or "等待新消息"
@@ -5542,10 +5591,13 @@ class PetWindow(QWidget):
         """当前没有目标对话，首条消息会在宿主机新建。官方接口不支持创建没有内容的空对话。"""
         if not self._ag_new_target:
             self._remember_ag_draft()
+            previous = self._ag_db_path
             # 清空目标标识后，原对话的后续事件不会混进新对话的卡片；采集器仍照常跟踪并驱动动作。
             self._ag_new_target = True
             self._ag_current_source_id = self._ag_db_path = self._ag_source_app = self._ag_title = ""
             self._ag_sync_events.clear()
+            self._ag_last_event = None
+            self._swap_bubble_draft(previous)
             if self._ag_viewing_sync:
                 self._restore_ag_draft()
                 if self._is_chat_open:
@@ -5553,6 +5605,7 @@ class PetWindow(QWidget):
         if self._ag_viewing_sync:
             self._warm_ag_sidecar()
             self._sync_chat_controls()
+        self._refresh_bubble_reply()
 
     def _resume_ag_follow(self) -> None:
         """重新进入实时对话时，没有写下内容的新对话草稿页自动让位给当前跟随的对话。"""
@@ -6096,6 +6149,7 @@ class PetWindow(QWidget):
                 worker.wait(400)
             elif not worker.result.ok:
                 self._ag_drafts[worker.db_path] = (worker.content, worker.result.error)
+        self._bubble_sending = False
         if self._closing_handled:
             if warm is not None:
                 warm.join(timeout=0.35)
@@ -6355,6 +6409,7 @@ class PetWindow(QWidget):
 
     def _bind_antigravity_conversation(self, binding: _SyncBinding, *, silent: bool) -> None:
         conversation = binding.conversation
+        previous = self._ag_db_path
         self._ag_sync_state = binding.state
         self._ag_collector = binding.collector
         self._ag_mirror_active = True
@@ -6366,6 +6421,11 @@ class PetWindow(QWidget):
             self._ag_db_path = str(conversation.db_path)
             self._ag_source_app = conversation.source_app
             self._ag_title = conversation.title
+            last = next((m for m in reversed(conversation.messages) if m.kind == "message"), None)
+            self._ag_last_event = last and SyncEvent(
+                last.role, last.text, last.kind, source_id=conversation.sync_key
+            )
+            self._swap_bubble_draft(previous)
         self._ag_manual = False
         self._ag_playback.clear()
         self._ag_last_shown = 0.0
@@ -6392,7 +6452,7 @@ class PetWindow(QWidget):
                 self._show_sync_chat_session()
         if not silent and not self._is_chat_open:
             self.show_bubble(
-                "还没有 Antigravity 对话喵～在聊天模式选择实时对话就能新建" if conversation is None
+                "还没有 Antigravity 对话喵～点菜单里的「气泡对话」就能直接新建" if conversation is None
                 else "Antigravity 对话播报已开启喵～新消息会出现在这里", 4.0,
             )
         AppLogger.info("ChatSync", "已连接反重力对话播报")
@@ -6456,8 +6516,12 @@ class PetWindow(QWidget):
             self._return_to_regular_chat()
         else:
             self._refresh_chat_sessions()
+        previous = self._ag_db_path
         self._ag_db_path = self._ag_source_app = self._ag_title = ""
         self._ag_new_target = False
+        self._ag_last_event = None
+        self._swap_bubble_draft(previous)
+        self._refresh_bubble_reply()
         if not silent and not self._is_chat_open:
             self.show_bubble("已停止 Antigravity 播报喵～", 3.0)
 
@@ -6520,7 +6584,8 @@ class PetWindow(QWidget):
             self._enter_ag_new_target()
         elif isinstance(status_data, dict):
             path = str(status_data.get("db_path") or "")
-            changed = path != self._ag_db_path
+            previous = self._ag_db_path
+            changed = path != previous
             if changed:
                 # 自动跟随也可能在输入途中改变目标，草稿和卡片不能串到另一个项目。
                 self._remember_ag_draft()
@@ -6542,6 +6607,12 @@ class PetWindow(QWidget):
                     if CharacterLore.has_speech_text(event.text, allow_symbols=event.role == "user")
                 ]
                 self._ag_sync_events.extend(recent)
+                self._ag_last_event = recent[-1] if recent else None
+                self._swap_bubble_draft(previous)
+                if self._ag_adopting and self._bubble_sending and self._sync_bubble_active and recent:
+                    # 气泡里刚新建的对话：首条消息和已有回复都在基线内，不会再作为新消息播报。
+                    self._bubble_source = self._ag_target_key()
+                    self._show_non_chat_bubble(self._sync_event_text(recent[-1]), from_sync=True)
                 # 同一批里尚未消费的增量可能已包含在近期消息中，不重复添加卡片。
                 shown = {(event.role, event.text) for event in recent}
                 batches = [
@@ -6558,6 +6629,7 @@ class PetWindow(QWidget):
                         self._render_sync_chat_events()
                 self._warm_ag_sidecar()
                 self._sync_chat_controls()
+            self._refresh_bubble_reply()
 
         if isinstance(work_data, dict):
             active_ids = {
@@ -6591,6 +6663,9 @@ class PetWindow(QWidget):
         items = events_data.get("items") or []
         if not items:
             return
+        for event in items:
+            if event.kind == "message" and event.source_id in ("", self._ag_target_key()):
+                self._ag_last_event = event
         # 聊天卡片按采集顺序立即更新，不受桌面气泡的节流与积压上限影响。
         if self._is_chat_open and not self._ag_playback and self._ag_pending_replace is None:
             for event in items:
@@ -6914,6 +6989,9 @@ class PetWindow(QWidget):
         self._update_sync_pose_for_event(event)
         if self._is_chat_open or not self.isVisible():
             return
+        if self._is_bubble_replying() and event.source_id not in ("", self._ag_target_key()):
+            # 正在回复当前对话时，其他会话的播报只驱动动作，不替换眼前的内容。
+            return
         message = self._sync_event_text(event)
         is_completion = event.role == "assistant" and event.kind == "message"
         if event.role == "user" or is_completion:
@@ -6929,6 +7007,7 @@ class PetWindow(QWidget):
             )
             self._sync_thinking_visible = event.kind == "thinking"
             self._is_forced_bubble_active = False
+            self._bubble_source = event.source_id
             self._show_non_chat_bubble(
                 message, from_sync=True, preserve_scroll=preserve_scroll
             )
@@ -6998,6 +7077,7 @@ class PetWindow(QWidget):
             from_sync and self._sync_bubble_active and self._speech_bubble.isVisible()
         )
         self._sync_bubble_active = from_sync
+        self._sync_bubble_reply()
         self._disable_chat_scroll_auto()
         if not self._chat_messages_panel.isHidden():
             self._chat_messages_panel.setVisible(False)
@@ -7035,6 +7115,7 @@ class PetWindow(QWidget):
             or self._ag_playback
             or self._ag_pending_replace is not None
             or self._speech_bubble.is_resizing()
+            or self._is_bubble_replying()
         ):
             self._bubble_timer.stop()
         else:
@@ -7049,6 +7130,7 @@ class PetWindow(QWidget):
                 or self._ag_playback
                 or self._ag_pending_replace is not None
                 or self._bubble_scroll.verticalScrollBar().isSliderDown()
+                or self._is_bubble_replying()
             ):
                 return
         elif self._is_bubble_hovered:
@@ -7087,6 +7169,12 @@ class PetWindow(QWidget):
             # 非聊天模式下收到新同步事件只记录数据不改聊天卡片，重新进入时按最新事件重绘。
             self._render_sync_chat_events()
             self._resume_ag_follow()
+        if (
+            self._ag_viewing_sync and self._bubble_reply_input.text() and not self._chat_input.text()
+        ):
+            # 气泡里没写完的内容带进聊天模式继续编辑。
+            self._chat_input.setText(self._bubble_reply_input.text())
+            self._bubble_reply_input.clear()
         self._toggle_chat_history(True)
         # 未填写 Key 不会产生请求错误，进入聊天时也需要明确显示配置提示。
         active_label = format_api_provider_label(self._settings.api_provider)
@@ -7235,26 +7323,125 @@ class PetWindow(QWidget):
         worker.finished.connect(lambda w=worker: self._cleanup_chat_worker(w))
         worker.start()
 
-    def _submit_ag_message(self) -> None:
-        content = self._chat_input.text()
+    def _start_ag_send(self, content: str, *, from_bubble: bool = False) -> bool:
+        """发往当前目标；没有目标时以该消息新建对话。同一时刻只允许一条消息在途。"""
         if (
-            not self._is_chat_open or not self._ag_can_send()
+            not self._ag_can_send()
             or not CharacterLore.has_speech_text(content, allow_symbols=True)
-            or self._ag_send_worker is not None
-            or self._ag_switching or self._waiting_chat_workers
+            or self._ag_send_worker is not None or self._ag_switching
         ):
-            return
+            return False
         worker = _AgSendWorker(
             self._ag_sender, self._ag_current_source_id, self._ag_db_path, content,
-            create=self._ag_new_target, parent=self,
+            create=self._ag_new_target, from_bubble=from_bubble, parent=self,
         )
         self._ag_send_worker = worker
-        self._ag_error = ""
-        self._chat_input.clear()
-        self._sync_chat_controls()
         worker.finished.connect(self._on_ag_send_finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater)
         worker.start()
+        return True
+
+    def _submit_ag_message(self) -> None:
+        if (
+            not self._is_chat_open or self._waiting_chat_workers
+            or not self._start_ag_send(self._chat_input.text())
+        ):
+            return
+        self._ag_error = ""
+        self._chat_input.clear()
+        self._sync_chat_controls()
+
+    # ==================== 普通气泡里的 Antigravity 实时对话 ====================
+
+    def _ag_target_key(self) -> str:
+        """当前目标的会话标识；等待首条消息新建对话时为固定值。"""
+        return "new" if self._ag_new_target else sync_source_key(
+            self._ag_current_source_id, self._ag_source_app
+        )
+
+    def _sync_bubble_reply(self) -> None:
+        """刷新输入行。只有气泡显示的就是当前目标时才能回复，避免把内容发给另一个对话。"""
+        available = (
+            not self._is_chat_open and self._sync_bubble_active and self._ag_can_send()
+            and self._bubble_source in ("", self._ag_target_key())
+        )
+        self._bubble_reply_shown = available
+        self._bubble_reply_panel.setVisible(available)
+        self._bubble_reply_panel.setEnabled(self._ag_send_worker is None and not self._ag_switching)
+        if not self._is_chat_open:
+            self._ag_notice.setText(self._bubble_reply_error)
+            self._ag_notice.setVisible(available and bool(self._bubble_reply_error))
+
+    def _refresh_bubble_reply(self, *, refocus: bool = False) -> None:
+        """状态变化后更新正在显示的播报气泡，并重新判断是否开始隐藏倒计时。"""
+        if self._closing_handled or self._is_chat_open:
+            return
+        self._sync_bubble_reply()
+        if not self._sync_bubble_active or not self._speech_bubble.isVisible():
+            return
+        if refocus and self._bubble_reply_shown and self._speech_bubble.isActiveWindow():
+            self._bubble_reply_input.setFocus()
+        self._relayout_stage_top()
+        self._restart_sync_bubble_timeout()
+
+    def _is_bubble_replying(self) -> bool:
+        """正在输入、留有未发送内容或等待发送结果。期间气泡不自动隐藏，桌宠也不走动。"""
+        return (
+            self._bubble_reply_shown and self._speech_bubble.isVisible()
+            and (
+                self._bubble_sending or self._bubble_reply_input.hasFocus()
+                or bool(self._bubble_reply_input.text())
+            )
+        )
+
+    def _swap_bubble_draft(self, previous: str) -> None:
+        """目标改变时收起原对话的草稿，换上新目标的草稿。"""
+        if previous == self._ag_db_path:
+            return
+        if self._bubble_reply_input.text():
+            self._bubble_drafts[previous] = self._bubble_reply_input.text()
+        self._bubble_reply_input.setText(self._bubble_drafts.pop(self._ag_db_path, ""))
+        self._bubble_reply_error = ""
+
+    def open_ag_bubble(self) -> None:
+        """从菜单唤出普通气泡并直接输入，不进入聊天模式。"""
+        if not self.isVisible():
+            self.show()
+        self._mark_pet_user_activity()
+        if self._is_chat_open:
+            self._close_bubble_click()
+        if not self._ag_mirror_active:
+            self.show_bubble(
+                "还没连上 Antigravity 对话喵～请确认桌面端已安装并打开过" if self._settings.chat_sync_enabled
+                else "请先在菜单里开启「实时同步 Antigravity 对话」喵～", 4.0, force=True,
+            )
+            return
+        if self._ag_new_target:
+            message = "发送首条消息，就会在 Antigravity 桌面端新建对话✦"
+        elif self._ag_last_event is not None:
+            message = self._sync_event_text(self._ag_last_event)
+        else:
+            message = f"已连接「{self._ag_display_title()}」✦"
+        self._sync_thinking_pinned = self._sync_thinking_visible = False
+        self._is_forced_bubble_active = False
+        self._bubble_source = self._ag_target_key()
+        self._show_non_chat_bubble(message, from_sync=True)
+        if self._bubble_reply_shown:
+            self._speech_bubble.raise_()
+            self._speech_bubble.activateWindow()
+            self._bubble_reply_input.setFocus()
+        self._restart_sync_bubble_timeout()
+
+    def _submit_bubble_reply(self) -> None:
+        self._mark_pet_user_activity()
+        if not self._bubble_reply_shown or not self._start_ag_send(
+            self._bubble_reply_input.text(), from_bubble=True
+        ):
+            return
+        self._bubble_sending = True
+        self._bubble_reply_error = ""
+        self._bubble_reply_input.clear()
+        self._refresh_bubble_reply()
 
     def _on_ag_send_finished(self) -> None:
         worker = self._ag_send_worker
@@ -7272,6 +7459,14 @@ class PetWindow(QWidget):
                     self._ag_poll_requests.put(("created", worker.result.conversation_id))
                 else:
                     self._ag_poll_requests.put(("refresh", None))
+        elif worker.from_bubble and not self._is_chat_open:
+            if worker.db_path == self._ag_db_path:
+                self._bubble_reply_input.setText(worker.content)
+                self._bubble_reply_error = worker.result.error
+            else:
+                self._bubble_drafts[worker.db_path] = worker.content
+                self._bubble_sending = False
+                self.show_bubble("发往上一个对话的消息没有成功，草稿已保留喵～", 4.0, force=True)
         elif self._ag_viewing_sync and worker.db_path == self._ag_db_path:
             self._chat_input.setText(worker.content)
             self._ag_error = worker.result.error
@@ -7284,6 +7479,9 @@ class PetWindow(QWidget):
             if self._is_chat_open:
                 self._relayout_stage_top()
                 self._chat_input.setFocus()
+        # 新建对话还要等待接入，此时仍视为发送中。
+        self._bubble_sending = self._bubble_sending and self._ag_adopting
+        self._refresh_bubble_reply(refocus=worker.from_bubble)
 
     def _cleanup_chat_worker(self, worker: _ChatWorker) -> None:
         self._waiting_chat_workers.discard(worker)
@@ -7523,7 +7721,7 @@ class PetWindow(QWidget):
 
         self._act_sync_chat.setToolTip(
             "已启用，等待可同步的 Antigravity 对话" if self._settings.chat_sync_enabled and not self._ag_mirror_active
-            else "把 Antigravity 的新消息实时播报到气泡"
+            else "把 Antigravity 的新消息实时播报到气泡，并可直接回复"
         )
 
         current_style = self._settings.style_mode
